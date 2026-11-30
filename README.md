@@ -4,7 +4,7 @@
 
 纯本地的 Chromium 密码管理器扩展（Manifest V3，Chrome / Edge / Brave，需 Chromium 111+）。数据只保存在本机：Argon2id + AES-256-GCM 加密，无云端、无账号、无网络请求。
 
-当前版本：**v2.6.5**（本机同步宿主 **v1.5.5**）。
+当前版本：**v2.6.6**（本机同步宿主 **v1.5.5**）。
 
 ## 主要功能
 
@@ -21,7 +21,7 @@
 
 ## 安装
 
-1. 从 [Releases](https://github.com/1214163108/SubVault/releases) 下载 `subvault-2.6.5.zip` 并解压（或直接使用本源码目录）。
+1. 从 [Releases](https://github.com/1214163108/SubVault/releases) 下载 `subvault-2.6.6.zip` 并解压（或直接使用本源码目录）。
 2. 打开 `chrome://extensions`（Edge 为 `edge://extensions`），开启右上角“开发者模式”。
 3. 点击“加载已解压的扩展程序”，选择解压后的目录。
 4. 点击工具栏 SubVault 图标，创建主密码。已打开的网页需刷新一次。

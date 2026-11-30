@@ -4521,10 +4521,23 @@ async function handleMessage(message, sender) {
           timeBasis: parsed.hasTimestamps ? 'file' : 'fileModified',
         };
       }
+      let csvEntries = parsed.entries;
+      let csvSkipped = parsed.skipped;
+      if (Array.isArray(message.selectedIndexes)) {
+        const selected = new Set(
+          message.selectedIndexes.map((value) => Number(value)).filter(Number.isInteger),
+        );
+        csvEntries = parsed.entries.filter((_, index) => selected.has(index));
+        csvSkipped += parsed.entries.length - csvEntries.length;
+        if (csvEntries.length === 0) {
+          throw new Error('请至少选择一条要导入的记录');
+        }
+      }
       return enqueue(async () => {
-        const result = await mergeImported(parsed.entries, `import:${parsed.format}`);
+        const result = await mergeImported(csvEntries, `import:${parsed.format}`);
         return {
           ...result,
+          skipped: csvSkipped,
           total: parsed.total,
           format: parsed.format,
           warnings: parsed.warnings,

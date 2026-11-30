@@ -3522,15 +3522,22 @@ async function confirmCsvImport(button) {
     button.textContent = '正在导入…';
     let entries = state.pendingImport.entries;
     let skipped = state.pendingImport.skipped;
+    let selectedIndexes = null;
     if (
       state.pendingImport.selection instanceof Set &&
       Array.isArray(state.pendingImport.previewRows)
     ) {
       const selection = state.pendingImport.selection;
-      const allRows = entries;
-      entries = allRows.filter((_, index) => selection.has(index));
-      skipped += allRows.length - entries.length;
-      if (entries.length === 0) {
+      if (Array.isArray(entries)) {
+        const allRows = entries;
+        entries = allRows.filter((_, index) => selection.has(index));
+        skipped += allRows.length - entries.length;
+      } else {
+        // CSV imports keep the raw text; the row indexes come from the preview.
+        selectedIndexes = [...selection].sort((a, b) => a - b);
+      }
+      const chosen = selectedIndexes ? selectedIndexes.length : entries.length;
+      if (chosen === 0) {
         toast('请至少勾选一条要导入的记录', { error: true });
         button.textContent = '确认导入（先自动保存快照）';
         return;
@@ -3549,6 +3556,7 @@ async function confirmCsvImport(button) {
             text: state.pendingImport.text,
             fileLastModified: state.pendingImport.fileLastModified,
             fileName: state.pendingImport.fileName,
+            selectedIndexes,
           });
     if (!result.ok) {
       showImportError(result.error || '导入失败');
@@ -3576,6 +3584,7 @@ function showImportResult(result, fileName) {
   $('importPreview').hidden = true;
   const box = $('importResult');
   box.className = 'result';
+  box.hidden = false;
   box.replaceChildren();
   box.append(div('result-title', `导入完成 · ${result.format || 'CSV'}`));
   box.append(
