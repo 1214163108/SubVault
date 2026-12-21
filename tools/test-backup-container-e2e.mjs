@@ -59,6 +59,7 @@ try {
   await page.reload();
   await page.waitForTimeout(900);
   await page.click('[data-section="transfer"]');
+  await page.click('#section-transfer .subtab[data-tab="export"]');
   await page.waitForTimeout(400);
 
   // 1. Export a backup and confirm the bytes are a private container, not JSON.

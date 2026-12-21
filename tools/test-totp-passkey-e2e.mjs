@@ -89,6 +89,7 @@ checks.kdbxGenerated = {
   length: (await options.inputValue('#kdbxExportPassword')).length,
   type: await options.getAttribute('#kdbxExportPassword', 'type'),
 };
+await options.click('#section-transfer .subtab[data-tab="export"]');
 await options.click('#exportBackupGenerate');
 checks.backupGenerated = {
   length: (await options.inputValue('#exportBackupPassword')).length,

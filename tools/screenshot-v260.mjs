@@ -94,6 +94,7 @@ await options.screenshot({ path: path.join(out, 'ui-2.6.1-entry-actions.png') })
 
 // WebDAV auto-backup card in the sync section.
 await options.click('[data-section="sync"]');
+await options.click('#section-sync .subtab[data-tab="webdav"]');
 await options.waitForTimeout(500);
 await options.evaluate(() => {
   const card = document.querySelector('#webdavCard');

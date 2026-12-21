@@ -1,5 +1,7 @@
 /** Cryptographically random password generator (no dependencies). */
 
+import { PASSPHRASE_WORDS } from './wordlist.js';
+
 const READABLE = {
   lower: 'abcdefghijkmnopqrstuvwxyz',
   upper: 'ABCDEFGHJKLMNPQRSTUVWXYZ',
@@ -61,4 +63,33 @@ export function generatePassword(options = {}) {
     [chars[i], chars[j]] = [chars[j], chars[i]];
   }
   return chars.slice(0, length).join('');
+}
+
+const SEPARATORS = ['-', '.', '_', ' ', '+', ':'];
+
+/**
+ * Diceware-style passphrase from the bundled offline word list.
+ * @param {{words?: number, separator?: string, capitalize?: boolean, includeNumber?: boolean}} [options]
+ */
+export function generatePassphrase(options = {}) {
+  const count = Math.min(12, Math.max(3, Math.round(Number(options.words) || 5)));
+  const separator = SEPARATORS.includes(options.separator) ? options.separator : '-';
+  const capitalize = options.capitalize !== false;
+  const includeNumber = options.includeNumber !== false;
+  const words = [];
+  for (let index = 0; index < count; index += 1) {
+    let word = PASSPHRASE_WORDS[randomInt(PASSPHRASE_WORDS.length)];
+    if (capitalize) word = word[0].toUpperCase() + word.slice(1);
+    words.push(word);
+  }
+  if (includeNumber) {
+    const at = randomInt(words.length);
+    words[at] = `${words[at]}${randomInt(10)}`;
+  }
+  return words.join(separator);
+}
+
+export function passphraseEntropyBits(words) {
+  const count = Math.min(12, Math.max(3, Math.round(Number(words) || 5)));
+  return Math.round(count * Math.log2(PASSPHRASE_WORDS.length));
 }

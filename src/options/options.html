@@ -5,9 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>SubVault 设置</title>
     <link rel="stylesheet" href="options.css" />
-    <script src="../vendor/kdbxweb-shim.js"></script>
-    <script src="../vendor/kdbxweb.min.js"></script>
-    <script src="../vendor/jsqr.min.js"></script>
   </head>
   <body class="booting">
     <div id="shell" class="shell">
@@ -25,48 +22,24 @@
         </div>
 
         <nav class="nav" aria-label="设置分组">
-          <div class="nav-group">
-            <div class="nav-group-label">密码库</div>
-            <button class="nav-item active" type="button" data-section="vault">
-              <span class="nav-dot"></span>全部账号
-            </button>
-          </div>
-          <div class="nav-group">
-            <div class="nav-group-label">日常使用</div>
-            <button class="nav-item" type="button" data-section="general">
-              <span class="nav-dot"></span>通用
-            </button>
-            <button class="nav-item" type="button" data-section="security">
-              <span class="nav-dot"></span>安全
-            </button>
-            <button class="nav-item" type="button" data-section="takeover">
-              <span class="nav-dot"></span>浏览器接管
-            </button>
-            <button class="nav-item" type="button" data-section="domains">
-              <span class="nav-dot"></span>域名与站点
-            </button>
-          </div>
-          <div class="nav-group">
-            <div class="nav-group-label">数据</div>
-            <button class="nav-item" type="button" data-section="sync">
-              <span class="nav-dot"></span>同步与备份
-            </button>
-            <button class="nav-item" type="button" data-section="transfer">
-              <span class="nav-dot"></span>导入与导出
-            </button>
-            <button class="nav-item" type="button" data-section="share">
-              <span class="nav-dot"></span>分享与旅行
-            </button>
-          </div>
-          <div class="nav-group">
-            <div class="nav-group-label">其他</div>
-            <button class="nav-item" type="button" data-section="language">
-              <span class="nav-dot"></span>语言与格式
-            </button>
-            <button class="nav-item" type="button" data-section="about">
-              <span class="nav-dot"></span>关于
-            </button>
-          </div>
+          <button class="nav-item active" type="button" data-section="vault">
+            <span class="nav-dot"></span>账号库
+          </button>
+          <button class="nav-item" type="button" data-section="fill">
+            <span class="nav-dot"></span>填充与保存
+          </button>
+          <button class="nav-item" type="button" data-section="security">
+            <span class="nav-dot"></span>安全
+          </button>
+          <button class="nav-item" type="button" data-section="sync">
+            <span class="nav-dot"></span>同步与备份
+          </button>
+          <button class="nav-item" type="button" data-section="transfer">
+            <span class="nav-dot"></span>导入与分享
+          </button>
+          <button class="nav-item" type="button" data-section="preferences">
+            <span class="nav-dot"></span>外观与关于
+          </button>
         </nav>
 
         <div class="sidebar-foot">
@@ -110,6 +83,9 @@
             <button class="stat warn" type="button" data-stat-filter="weak" title="只看弱密码">
               <strong id="statWeak">0</strong><span>弱密码</span>
             </button>
+            <button class="stat warn" type="button" data-stat-filter="breached" title="只看离线泄露词典命中的密码">
+              <strong id="statBreached">0</strong><span>已泄露</span>
+            </button>
             <button class="stat warn" type="button" data-stat-filter="reused" title="只看重复使用的密码">
               <strong id="statReused">0</strong><span>重复使用</span>
             </button>
@@ -118,6 +94,12 @@
             </button>
             <button class="stat warn" type="button" data-stat-filter="http" title="只看 HTTP 明文站点">
               <strong id="statHttp">0</strong><span>HTTP 明文</span>
+            </button>
+            <button class="stat warn" type="button" data-stat-filter="expired" title="只看已过期的账号">
+              <strong id="statExpired">0</strong><span>已过期</span>
+            </button>
+            <button class="stat warn" type="button" data-stat-filter="expiring" title="只看 30 天内到期的账号">
+              <strong id="statExpiring">0</strong><span>即将到期</span>
             </button>
           </div>
 
@@ -138,22 +120,38 @@
             </div>
           </div>
 
+          <div class="health-tools">
+            <div class="health-tools-row">
+              <button id="upgradeHttpBtn" class="btn subtle" type="button" title="把 HTTP 网址改为 HTTPS（不改动站点与账号）">一键升级 HTTPS</button>
+              <button id="importBreachBtn" class="btn subtle" type="button" title="导入本机 SHA-1 哈希词典，全部在本地比对，不会上传或联网查询">导入离线泄露词典</button>
+              <input id="importBreachFile" type="file" accept=".txt,.csv,.lst,.hash,.sha1,.log" hidden />
+              <button id="clearBreachBtn" class="btn ghost" type="button" hidden>清除词典</button>
+            </div>
+            <small id="breachStatus" class="hint">未导入离线泄露词典。词典只保存在本机，不会上传，也不会联网查询。</small>
+          </div>
+
           <div class="toolbar">
             <div class="search">
               <svg viewBox="0 0 24 24" aria-hidden="true">
                 <path fill="currentColor" d="M10 4a6 6 0 1 0 3.8 10.7l4.7 4.7 1.4-1.4-4.7-4.7A6 6 0 0 0 10 4Zm0 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8Z" />
               </svg>
-              <input id="searchInput" type="search" placeholder="搜索网站、标题或账号…" autocomplete="off" />
+              <input id="searchInput" type="search" placeholder="搜索…支持 tag: folder: host: is:weak has:totp" autocomplete="off" title="支持 tag:财务、folder:工作、host:example、is:favorite、is:weak、is:expired、is:reauth、has:totp、has:attachments 等；用 - 开头表示排除，可用双引号包裹空格" />
             </div>
             <select id="filterSelect" aria-label="筛选">
               <option value="all">全部账号</option>
               <option value="favorite">收藏</option>
               <option value="recent">最近使用</option>
               <option value="weak">弱密码</option>
+              <option value="breached">已泄露（离线词典）</option>
               <option value="reused">重复使用</option>
               <option value="old" id="filterOldOption">超过 1 年</option>
               <option value="http">HTTP 明文</option>
               <option value="totp">含动态码</option>
+              <option value="expired">已过期</option>
+              <option value="expiring">即将到期</option>
+              <option value="attachments">含附件</option>
+              <option value="custom">含自定义字段</option>
+              <option value="reauth">需要二次验证</option>
               <option value="issues">需要处理</option>
             </select>
             <select id="hostFilter" aria-label="按站点筛选">
@@ -168,10 +166,21 @@
               <option value="updated">最近更新</option>
               <option value="changed">记录时间</option>
             </select>
+            <button id="selectAllBtn" class="btn" type="button" title="选择当前筛选出的全部账号">全选筛选结果</button>
             <button id="findDuplicatesBtn" class="btn" type="button">检查重复</button>
             <button id="openTrashBtn" class="btn trash-trigger" type="button">
               回收站<span id="trashCount" class="trash-count" hidden>0</span>
             </button>
+          </div>
+
+          <div class="saved-views-row">
+            <span class="muted-text">智能视图</span>
+            <select id="savedViewsSelect" aria-label="智能视图">
+              <option value="">选择已保存的视图</option>
+            </select>
+            <input id="savedViewName" type="text" maxlength="40" placeholder="视图名称" aria-label="视图名称" autocomplete="off" />
+            <button id="saveViewBtn" class="btn subtle" type="button" title="把当前搜索、筛选和排序保存为视图">保存当前视图</button>
+            <button id="deleteViewBtn" class="btn subtle" type="button">删除视图</button>
           </div>
 
           <div id="duplicatesPanel" class="result" hidden></div>
@@ -180,6 +189,11 @@
             <span id="bulkCount">已选 0 项</span>
             <button id="bulkFavoriteBtn" class="btn subtle" type="button">收藏</button>
             <button id="bulkUnfavoriteBtn" class="btn subtle" type="button">取消收藏</button>
+            <input id="bulkFolder" type="text" autocomplete="off" placeholder="移动到文件夹（留空=移出）" aria-label="移动到文件夹" />
+            <button id="bulkMoveBtn" class="btn subtle" type="button">移动</button>
+            <input id="bulkTags" type="text" autocomplete="off" placeholder="标签，逗号分隔" aria-label="批量标签" />
+            <button id="bulkAddTagBtn" class="btn subtle" type="button">加标签</button>
+            <button id="bulkRemoveTagBtn" class="btn subtle" type="button">移除标签</button>
             <button id="bulkDeleteBtn" class="btn danger" type="button">删除</button>
             <button id="bulkClearBtn" class="link-btn" type="button">清除选择</button>
           </div>
@@ -195,149 +209,100 @@
           </div>
         </section>
 
-        <section id="section-transfer" class="section" hidden>
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <h2>导入密码</h2>
-                <p>支持 Chrome / Edge / Firefox / Bitwarden / LastPass / 1Password 导出的 CSV，以及 Bitwarden 未加密 JSON、1Password 1PUX。</p>
-              </div>
-              <span class="tag">CSV · JSON · 1PUX</span>
-            </div>
-            <ol class="steps">
-              <li>在浏览器或密码管理器中导出 CSV / JSON / 1PUX 文件。</li>
-              <li>把文件拖到下方，或点击选择文件。</li>
-              <li>导入后建议删除明文导出文件；SubVault 会先下载导入前加密快照。</li>
-            </ol>
-            <div id="dropZone" class="dropzone">
-              <input id="csvFile" type="file" accept=".csv,.json,.1pux,text/csv,application/json" hidden />
-              <button id="chooseCsvBtn" class="btn primary" type="button">选择导入文件</button>
-              <p>支持 CSV / Bitwarden JSON / 1PUX，或把文件拖到这里</p>
-            </div>
-            <div id="importPreview" class="result preview" hidden></div>
-            <div id="importResult" class="result" hidden></div>
-            <div class="notice">
-              合并规则：默认同一主域下的同一账号只保留“密码记录时间”最新的一条；配置为独立主域后，按每个子域分别合并。
-            </div>
+        <section id="section-fill" class="section" hidden>
+          <div class="subtabs" role="tablist" aria-label="填充与保存">
+            <button class="subtab active" type="button" role="tab" data-tab="autofill" aria-selected="true">自动填充</button>
+            <button class="subtab" type="button" role="tab" data-tab="prompts" aria-selected="false">保存与提示</button>
+            <button class="subtab" type="button" role="tab" data-tab="domains" aria-selected="false">域名与站点</button>
+            <button class="subtab" type="button" role="tab" data-tab="profiles" aria-selected="false">资料模板</button>
+            <button class="subtab" type="button" role="tab" data-tab="generator" aria-selected="false">密码生成器</button>
+            <button class="subtab" type="button" role="tab" data-tab="takeover" aria-selected="false">接管 Chrome</button>
           </div>
-
-          <div class="card">
+          <div class="tab-panel" data-tab-panel="autofill">
+          <div class="card" id="fillCard">
             <div class="card-head">
               <div>
-                <h2>KeePass KDBX</h2>
-                <p>导入 .kdbx 密码库，或把当前账号导出为 KeePass 4 格式。</p>
+                <h2>自动填充</h2>
+                <p>控制输入框里的钥匙按钮、唯一账号自动填充与聚焦时是否自动弹出账号选择。</p>
               </div>
-              <span class="tag">互操作</span>
             </div>
-            <div class="inline-form">
-              <input id="kdbxFile" type="file" accept=".kdbx" />
-              <input id="kdbxPassword" type="password" placeholder="该 KDBX 的密码" autocomplete="off" />
-              <label class="key-file-field">
-                <span>密钥文件（可选）</span>
-                <input id="kdbxKeyFile" type="file" />
-              </label>
-              <button id="kdbxImportBtn" class="btn primary" type="button">导入 KDBX</button>
-            </div>
-            <p id="kdbxError" class="form-error" hidden></p>
-            <div class="inline-form">
-              <input id="kdbxExportPassword" type="password" placeholder="导出密码（至少 10 位）" autocomplete="new-password" />
-              <button id="kdbxExportGenerate" class="btn ghost" type="button" aria-label="生成强随机密码">生成</button>
-              <button id="kdbxExportBtn" class="btn" type="button">导出 KDBX</button>
-            </div>
-            <div class="notice">
-              KDBX 使用 Argon2id 派生密钥；导入时在本地解析，不会上传文件。导出文件请与主密码分开保管。
-            </div>
+
+            <label class="switch-row">
+              <span>
+                <strong>显示输入框钥匙按钮</strong>
+                <small>聚焦登录框时显示 SubVault 填充入口。</small>
+              </span>
+              <input id="showIconToggle" type="checkbox" data-setting="showIcon" />
+              <span class="switch"></span>
+            </label>
+            <label class="switch-row">
+              <span>
+                <strong>自动填充唯一账号</strong>
+                <small>页面只有一个匹配账号时自动填入，默认关闭。</small>
+              </span>
+              <input id="autoFillToggle" type="checkbox" data-setting="autoFill" />
+              <span class="switch"></span>
+            </label>
+            <label class="switch-row">
+              <span>
+                <strong>聚焦时自动弹出账号选择</strong>
+                <small>点击/聚焦登录框后自动打开 popover；不会自动提交。建议删除浏览器自带的已保存密码后再开启。</small>
+              </span>
+              <input id="autoOpenToggle" type="checkbox" data-setting="autoOpenOnFocus" />
+              <span class="switch"></span>
+            </label>
+            <label class="check">
+              <input id="allowSequenceSubmit" type="checkbox" data-setting="allowSequenceSubmit" />
+              <span>允许填充序列执行“按 Enter”提交（默认关闭，避免误登录）</span>
+            </label>
           </div>
-
-          <div class="card">
+          </div>
+          <div class="tab-panel" data-tab-panel="prompts" hidden>
+          <div class="card" id="promptsCard">
             <div class="card-head">
               <div>
-                <h2>加密备份</h2>
-                <p>备份文件本身是 AES-256-GCM 密文，可安全保存到网盘或移动硬盘。</p>
+                <h2>保存与页面提示</h2>
+                <p>控制保存登录信息的询问，以及网页内动态码提示的显示时长。</p>
               </div>
-              <span class="tag">推荐</span>
             </div>
-            <label class="field">
-              <span>独立备份密码（可选）</span>
-              <div class="secret-row">
-                <input id="exportBackupPassword" type="password" autocomplete="new-password" placeholder="至少 10 位；留空则使用主密码保护" />
-                <button id="exportBackupGenerate" class="btn ghost" type="button" aria-label="生成强随机密码">生成</button>
-              </div>
+
+            <label class="switch-row">
+              <span>
+                <strong>提示保存新登录</strong>
+                <small>点击登录按钮或按 Enter 提交后，询问是否保存到密码库。</small>
+              </span>
+              <input id="savePromptToggle" type="checkbox" data-setting="savePrompt" />
+              <span class="switch"></span>
             </label>
-            <label class="check backup-check">
-              <input id="exportBackupKeyFile" type="checkbox" />
-              <span>同时生成密钥文件（.svkey），导入时必须一并提供</span>
-            </label>
-            <label class="field">
-              <span>备份有效期</span>
-              <select id="exportBackupExpiry">
-                <option value="0">不过期（推荐长期备份）</option>
-                <option value="1">1 天</option>
-                <option value="7">7 天</option>
-                <option value="30">30 天</option>
-                <option value="90">90 天</option>
+            <label class="select-row">
+              <span>
+                <strong>保存提示位置</strong>
+                <small>左上 / 右上 / 左下 / 右下 / 居中；账号填入、保存成功等所有页面提示都会跟随此位置。</small>
+              </span>
+              <select id="savePromptPositionSelect">
+                <option value="top-right">右上</option>
+                <option value="top-left">左上</option>
+                <option value="bottom-left">左下</option>
+                <option value="bottom-right">右下</option>
+                <option value="center">居中</option>
               </select>
             </label>
-            <div class="notice">
-              设置有效期后，过期时间会绑定到备份密钥派生；文件过期后，即使知道备份密码也无法解密。设置有效期必须填写独立备份密码。
-            </div>
-            <div class="notice">
-              备份会包含账号、设置、子域规则和站点忽略列表，但不包含主密码或派生密钥。独立密码会用新的随机盐重新加密，不会保存在扩展里。
-            </div>
-            <div class="notice">
-              勾选密钥文件后，会额外下载一个 40 字节的 .svkey 文件。它不包含密码，但会和备份密码一起参与密钥派生：缺少它或换成别的密钥文件都无法解密，请与备份文件分开存放。
-            </div>
-            <div class="button-row">
-              <button id="exportBackupBtn" class="btn primary" type="button">导出加密备份</button>
-              <button id="chooseBackupBtn" class="btn" type="button">选择备份文件</button>
-              <input id="backupFile" type="file" accept=".svbak,.json,application/octet-stream,application/json" hidden />
-            </div>
-            <div id="backupFileName" class="file-name" hidden></div>
-            <div id="backupHealth" class="status-box">最近备份：尚未记录</div>
-            <div class="button-row">
-              <button id="recoveryKitBtn" class="btn" type="button">下载恢复说明</button>
-              <button id="recoveryKitViewBtn" class="btn" type="button">查看恢复说明</button>
-              <button id="verifyBackupBtn" class="btn" type="button">校验所选备份结构</button>
-            </div>
-            <div class="form-grid two backup-options">
-              <label class="field">
-                <span>恢复方式</span>
-                <select id="backupRestoreMode">
-                  <option value="merge">合并到现有密码库</option>
-                  <option value="replace">覆盖整个密码库</option>
-                </select>
-              </label>
-              <label class="check backup-check">
-                <input id="backupRestoreSettings" type="checkbox" checked />
-                <span>同时恢复设置、子域规则和站点例外</span>
-              </label>
-            </div>
-            <label class="field" id="backupKeyFileRow" hidden>
-              <span>密钥文件（该备份已绑定 .svkey）</span>
-              <input id="backupKeyFile" type="file" accept=".svkey,application/octet-stream" />
+            <label class="select-row">
+              <span>
+                <strong>网页动态码提示时长</strong>
+                <small>检测到当前网站有动态码时，在网页右上角显示验证码与复制按钮；到时间后自动收起。</small>
+              </span>
+              <select id="otpToastSecondsSelect">
+                <option value="3">3 秒</option>
+                <option value="5">5 秒</option>
+                <option value="8">8 秒</option>
+                <option value="10">10 秒</option>
+                <option value="15">15 秒</option>
+              </select>
             </label>
-            <div class="inline-form">
-              <input id="backupPassword" type="password" placeholder="备份文件密码（独立密码或主密码）" autocomplete="off" />
-              <button id="importBackupBtn" class="btn" type="button">恢复备份</button>
-            </div>
           </div>
-
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <h2>导出明文 CSV</h2>
-                <p>格式与 Chrome 兼容，可用于迁移到其他密码管理器。</p>
-              </div>
-              <span class="tag danger">明文</span>
-            </div>
-            <div class="warning-box">
-              CSV 中的密码没有任何加密。导出后请立即转移或删除，不要通过聊天软件或邮件发送。
-            </div>
-            <button id="exportCsvBtn" class="btn" type="button">导出明文 CSV</button>
           </div>
-        </section>
-
-        <section id="section-domains" class="section" hidden>
+          <div class="tab-panel" data-tab-panel="domains" hidden>
           <div class="card">
             <div class="card-head">
               <div>
@@ -438,9 +403,469 @@
             <div id="exceptionList" class="domain-list"></div>
             <div id="exceptionEmpty" class="empty-small">尚未配置站点例外。</div>
           </div>
+          </div>
+          <div class="tab-panel" data-tab-panel="profiles" hidden>
+          <div class="card" id="profileManageCard">
+            <div class="card-head">
+              <div>
+                <h2>身份资料模板</h2>
+                <p>用于姓名、邮箱、电话、地址等非登录表单；在弹窗中选择模板后一键填充。</p>
+              </div>
+            </div>
+            <label class="field">
+              <span>模板</span>
+              <select id="profileSelectOptions">
+                <option value="">新建资料</option>
+              </select>
+            </label>
+            <div class="form-grid two">
+              <label class="field"><span>模板名称</span><input id="profileName" type="text" maxlength="60" placeholder="例如：个人资料" /></label>
+              <label class="field"><span>姓名</span><input id="profileFullName" type="text" maxlength="200" /></label>
+              <label class="field"><span>邮箱</span><input id="profileEmail" type="email" maxlength="200" /></label>
+              <label class="field"><span>电话</span><input id="profilePhone" type="tel" maxlength="60" /></label>
+              <label class="field"><span>公司</span><input id="profileCompany" type="text" maxlength="200" /></label>
+              <label class="field"><span>网站</span><input id="profileWebsite" type="url" maxlength="300" /></label>
+              <label class="field"><span>支付卡号</span><input id="profileCardNumber" type="text" maxlength="32" autocomplete="off" placeholder="仅本机加密保存" /></label>
+              <label class="field"><span>持卡人</span><input id="profileCardHolder" type="text" maxlength="120" autocomplete="off" /></label>
+              <label class="field"><span>有效期（MM/YY）</span><input id="profileCardExpiry" type="text" maxlength="7" autocomplete="off" placeholder="12/28" /></label>
+              <label class="field"><span>安全码（CVC）</span><input id="profileCardCvc" type="password" maxlength="4" autocomplete="off" /></label>
+            </div>
+            <label class="field"><span>地址</span><textarea id="profileAddress" rows="2" maxlength="500"></textarea></label>
+            <label class="field"><span>备注</span><textarea id="profileNotes" rows="2" maxlength="2000"></textarea></label>
+            <div class="button-row">
+              <button id="profileSaveBtn" class="btn primary" type="button">保存资料模板</button>
+              <button id="profileDeleteBtn" class="btn danger-ghost" type="button" hidden>删除</button>
+            </div>
+            <p id="profileError" class="form-error" hidden></p>
+            <div class="notice">资料模板与支付卡信息一起加密保存在本机，不会上传；仅在购物结算页由你手动选择模板后填充。</div>
+          </div>
+          </div>
+          <div class="tab-panel" data-tab-panel="generator" hidden>
+            <div class="generator-card" id="generatorCard">
+              <div class="generator-head">
+                <div class="appearance-copy">
+                  <strong>默认密码生成器</strong>
+                  <small>用于新账号、修改密码和所有“生成强随机密码”按钮；长度 8–128，可组合大小写、数字、符号与易读模式。</small>
+                </div>
+                <button id="generatorPreviewBtn" class="btn" type="button">生成预览</button>
+              </div>
+              <div class="gen-config-grid">
+                <label class="field">
+                  <span>生成模式</span>
+                  <select id="genModeSelect">
+                    <option value="password">随机密码</option>
+                    <option value="passphrase">记忆短语</option>
+                  </select>
+                </label>
+              </div>
+              <div class="gen-config-grid" id="genPasswordOptions">
+                <label class="field">
+                  <span>长度</span>
+                  <input id="genLengthInput" type="number" min="8" max="128" step="1" value="20" />
+                </label>
+                <label class="check"><input id="genUpper" type="checkbox" checked /><span>大写 A–Z</span></label>
+                <label class="check"><input id="genLower" type="checkbox" checked /><span>小写 a–z</span></label>
+                <label class="check"><input id="genDigits" type="checkbox" checked /><span>数字 0–9</span></label>
+                <label class="check"><input id="genSymbols" type="checkbox" checked /><span>符号 !@#$</span></label>
+                <label class="check"><input id="genReadable" type="checkbox" checked /><span>易读（排除 1/l/I/0/O）</span></label>
+              </div>
+              <div class="gen-config-grid" id="genPassphraseOptions" hidden>
+                <label class="field">
+                  <span>词数</span>
+                  <input id="genWordsInput" type="number" min="3" max="12" step="1" value="5" />
+                </label>
+                <label class="field">
+                  <span>分隔符</span>
+                  <select id="genSeparatorSelect">
+                    <option value="-">-（连字符）</option>
+                    <option value=".">.（句点）</option>
+                    <option value="_">_（下划线）</option>
+                    <option value=" ">空格</option>
+                    <option value="+">+（加号）</option>
+                    <option value=":">:（冒号）</option>
+                  </select>
+                </label>
+                <label class="check"><input id="genCapitalize" type="checkbox" checked /><span>首字母大写</span></label>
+                <label class="check"><input id="genIncludeNumber" type="checkbox" checked /><span>随机附加一个数字</span></label>
+              </div>
+              <div class="gen-preview-row">
+                <code id="genPreview"><span>点击“生成预览”</span></code>
+                <button id="genCopyBtn" class="btn subtle" type="button">复制</button>
+              </div>
+              <div class="gen-site-rules" id="genSiteRules">
+                <div class="generator-head">
+                  <div class="appearance-copy">
+                    <strong>站点级生成规则</strong>
+                    <small>为某个站点单独保存生成参数，留空则使用上面的默认生成器；按完整主机名匹配（含 www）。</small>
+                  </div>
+                </div>
+                <div class="inline-form">
+                  <input id="genRuleHost" type="text" placeholder="例如：example.com" autocomplete="off" spellcheck="false" />
+                  <button id="genRuleSaveBtn" class="btn primary" type="button">保存为站点规则</button>
+                </div>
+                <div id="genRuleList" class="gen-rule-list"></div>
+              </div>
+            </div>
+          </div>
+          <div class="tab-panel" data-tab-panel="takeover" hidden>
+          <div class="card" id="takeoverCard">
+            <div class="card-head">
+              <div>
+                <h2>接管 Chrome 自带密码管理器</h2>
+                <p>SubVault 会标记登录框、清除 Chrome 原生自动填充，并用自己的面板填充。</p>
+              </div>
+              <span id="takeoverBadge" class="tag">检测中</span>
+            </div>
+
+            <label class="switch-row">
+              <span>
+                <strong>启用接管模式</strong>
+                <small>仅当 SubVault 已有当前网站账号时，才清除 Chrome 的自动填充结果。</small>
+              </span>
+              <input id="takeoverToggle" type="checkbox" data-setting="takeoverMode" />
+              <span class="switch"></span>
+            </label>
+
+            <label class="switch-row">
+              <span>
+                <strong>清除 Chrome 原生自动填充</strong>
+                <small>页面加载后，把 Chrome 自动填入的密码清空，交由 SubVault 选择账号。</small>
+              </span>
+              <input id="clearNativeToggle" type="checkbox" data-setting="clearNativeAutofill" />
+              <span class="switch"></span>
+            </label>
+
+            <div class="divider"></div>
+
+            <label class="switch-row">
+              <span>
+                <strong>关闭 Chrome 的“保存密码”提示</strong>
+                <small>通过 chrome.privacy API 修改 Chrome 全局设置，需要你确认。</small>
+              </span>
+              <input id="chromeSaveToggle" type="checkbox" />
+              <span class="switch"></span>
+            </label>
+
+            <div id="takeoverStatus" class="status-box">正在读取 Chrome 设置…</div>
+            <div class="button-row">
+              <button id="openChromeSettingsBtn" class="btn" type="button">打开 Chrome 密码设置</button>
+              <button id="restoreChromeBtn" class="btn" type="button" hidden>恢复 Chrome 保存提示</button>
+            </div>
+            <div class="warning-box">
+              扩展无法移除输入框内 Chrome 自带的钥匙图标，也无法让 Chrome 彻底停止识别登录表单；接管通过“标记 + 清除原生填充 + 自有面板”实现。关闭 Chrome 保存提示会修改浏览器全局设置，卸载扩展前请先恢复。
+            </div>
+          </div>
+          </div>
         </section>
 
         <section id="section-security" class="section" hidden>
+          <div class="subtabs" role="tablist" aria-label="安全">
+            <button class="subtab active" type="button" role="tab" data-tab="lock" aria-selected="true">锁定与隐私</button>
+            <button class="subtab" type="button" role="tab" data-tab="crypto" aria-selected="false">解锁与加密</button>
+            <button class="subtab" type="button" role="tab" data-tab="activity" aria-selected="false">活动日志</button>
+          </div>
+          <div class="tab-panel" data-tab-panel="lock">
+          <div class="card" id="lockCard">
+            <div class="card-head">
+              <div>
+                <h2>自动锁定与隐私</h2>
+                <p>控制 SubVault 何时锁定，以及锁定前后如何保护屏幕上的内容。</p>
+              </div>
+            </div>
+
+            <label class="select-row">
+              <span>
+                <strong>自动锁定</strong>
+                <small>无操作一段时间后清除内存中的解密密钥。</small>
+              </span>
+              <select id="autoLockSelect">
+                <option value="1">1 分钟</option>
+                <option value="5">5 分钟</option>
+                <option value="15">15 分钟</option>
+                <option value="30">30 分钟</option>
+                <option value="60">60 分钟</option>
+                <option value="0">不按时间锁定（系统锁仍可锁）</option>
+                <option value="-1">永不锁定（重启浏览器、电脑也不锁）</option>
+              </select>
+            </label>
+            <p class="muted-text auto-lock-note">自动锁定按“最后一次 SubVault 操作”计时；系统锁屏/系统空闲锁定是独立开关，不受这里的分钟数影响。</p>
+            <label class="switch-row">
+              <span>
+                <strong>系统锁屏时立即锁定</strong>
+                <small>使用 chrome.idle 监听系统锁屏，锁屏后立刻清除内存密钥。</small>
+              </span>
+              <input id="lockOnSystemLockToggle" type="checkbox" data-setting="lockOnSystemLock" />
+              <span class="switch"></span>
+            </label>
+            <label class="switch-row">
+              <span>
+                <strong>系统空闲时锁定</strong>
+                <small>系统无输入约 1 分钟后锁定；观看视频时可能误触，默认关闭。</small>
+              </span>
+              <input id="lockOnSystemIdleToggle" type="checkbox" data-setting="lockOnSystemIdle" />
+              <span class="switch"></span>
+            </label>
+            <label class="switch-row">
+              <span>
+                <strong>窗口失焦时自动隐藏内容</strong>
+                <small>切换到其他窗口、标签页或开发者工具时，用遮罩盖住密码库内容；点击遮罩即可继续。关闭后不再自动遮挡，适合频繁查看或调试时使用。</small>
+              </span>
+              <input id="privacyShieldToggle" type="checkbox" data-setting="privacyShieldOnBlur" />
+              <span class="switch"></span>
+            </label>
+            <label class="select-row">
+              <span>
+                <strong>复制后清除剪贴板</strong>
+                <small>到期后如果剪贴板仍是刚复制的密码，会尝试清空；浏览器不允许读取剪贴板时请用下方按钮。</small>
+              </span>
+              <select id="clipboardClearSelect">
+                <option value="0">不清除</option>
+                <option value="15">15 秒</option>
+                <option value="30">30 秒</option>
+                <option value="60">60 秒</option>
+                <option value="120">120 秒</option>
+              </select>
+            </label>
+            <div class="button-row clipboard-row">
+              <button id="clearClipboardBtn" class="btn" type="button">立即清除剪贴板</button>
+              <span class="muted-text">复制密码后建议尽快清除。</span>
+            </div>
+            <div class="button-row clipboard-row">
+              <button id="enableClipboardReadBtn" class="btn" type="button">允许读取剪贴板（自动清除）</button>
+              <span id="clipboardReadStatus" class="muted-text"></span>
+            </div>
+          </div>
+          </div>
+          <div class="tab-panel" data-tab-panel="crypto" hidden>
+          <div class="card" id="vaultManageCard">
+            <div class="card-head">
+              <div>
+                <h2>密码库</h2>
+                <p>每套密码库有独立主密码与加密数据；本机最多 20 套。</p>
+              </div>
+              <span id="vaultActiveTag" class="tag">当前</span>
+            </div>
+            <div id="vaultManageList" class="vault-manage-list"></div>
+            <div class="inline-form">
+              <input id="newVaultName" type="text" maxlength="60" placeholder="新密码库名称" autocomplete="off" />
+              <input id="newVaultPassword" type="password" placeholder="新密码库主密码（至少 10 位）" autocomplete="new-password" />
+              <button id="newVaultCreateBtn" class="btn primary" type="button">新建密码库</button>
+            </div>
+            <p id="vaultManageError" class="form-error" hidden></p>
+            <div class="notice">切换或新建密码库会先锁定当前库。删除密码库需要再次输入该库主密码。</div>
+          </div>
+
+          <div class="card" id="kdfCard">
+            <div class="card-head">
+              <div>
+                <h2>密钥派生（KDF）</h2>
+                <p>新建密码库或下次修改主密码时生效；已有密码库仍可正常解锁。</p>
+              </div>
+            </div>
+
+            <label class="select-row">
+              <span>
+                <strong>密钥派生算法（KDF）</strong>
+                <small>Argon2id 更抗 GPU 暴力破解（64 MiB 内存、3 轮）；PBKDF2-SHA512 兼容性最好。修改后会在新建密码库或下次修改主密码时生效，已有密码库仍可正常解锁。</small>
+              </span>
+              <select id="kdfSelect">
+                <option value="argon2id">Argon2id（推荐）</option>
+                <option value="pbkdf2">PBKDF2-SHA512</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="card" id="deviceUnlockCard">
+            <div class="card-head">
+              <div>
+                <h2>设备快速解锁</h2>
+                <p>用 Windows 当前用户的 DPAPI 保护一份仅限本机的 VaultKey；不保存主密码，绑定不会同步。</p>
+              </div>
+              <span id="deviceBindTag" class="tag">检测中</span>
+            </div>
+            <p id="deviceBindStatus" class="fineprint"></p>
+            <p id="deviceBindHint" class="fineprint">启用后，锁定时可用本机设备直接解锁。丢失设备绑定或换机器时，仍可用主密码解锁；主密码永远可回退。</p>
+            <p id="deviceBindError" class="form-error" hidden></p>
+            <div class="sync-card-actions">
+              <button id="deviceEnableBtn" class="btn primary" type="button">启用设备快速解锁</button>
+              <button id="deviceDisableBtn" class="btn danger-ghost" type="button" hidden>移除本机绑定</button>
+            </div>
+            <div class="notice">
+              设备绑定只支持 Windows 同步宿主（DPAPI）。绑定文件位于宿主数据目录，不能在其他设备使用；删除密码库或回滚格式会自动移除绑定。
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>密钥文件（双因素解锁）</h2>
+                <p>启用后，解锁时必须同时提供主密码和密钥文件。文件内容不会保存到扩展存储，只参与本地密钥派生。</p>
+              </div>
+              <span id="keyFileStatus" class="tag">未启用</span>
+            </div>
+            <label class="field">
+              <span>当前主密码</span>
+              <input id="keyFilePassword" type="password" autocomplete="current-password" placeholder="用于确认身份" />
+            </label>
+            <label class="field" id="keyFileCurrentRow" hidden>
+              <span>当前密钥文件</span>
+              <input id="keyFileCurrent" type="file" />
+            </label>
+            <label class="field">
+              <span>新密钥文件（启用或更换时选择）</span>
+              <input id="keyFileNew" type="file" />
+            </label>
+            <p id="keyFileError" class="form-error" hidden></p>
+            <div class="inline-actions">
+              <button id="keyFileSaveBtn" class="btn primary" type="button">启用 / 更新密钥文件</button>
+              <button id="keyFileDisableBtn" class="btn ghost" type="button" hidden>停用密钥文件</button>
+            </div>
+            <div class="notice">
+              忘记密钥文件将无法解锁；请把密钥文件与主密码分开备份。修改主密码不会改变已启用的密钥文件。
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>修改主密码</h2>
+                <p>修改后会用新密钥重新加密整个密码库。</p>
+              </div>
+            </div>
+            <div class="form-grid">
+              <label class="field">
+                <span>当前主密码</span>
+                <input id="currentPassword" type="password" autocomplete="current-password" />
+              </label>
+              <label class="field">
+                <span>新主密码</span>
+                <input id="newPassword" type="password" autocomplete="new-password" placeholder="至少 10 个字符" />
+              </label>
+              <div class="strength">
+                <div class="strength-bar"><i id="newPasswordStrengthBar"></i></div>
+                <span id="newPasswordStrengthText">未输入</span>
+              </div>
+              <p class="fineprint" id="newPasswordHint" hidden></p>
+              <label class="check" id="newPasswordAckLabel" hidden>
+                <input id="newPasswordAck" type="checkbox" />
+                <span>我了解该主密码强度一般，仍要使用</span>
+              </label>
+              <label class="field">
+                <span>确认新主密码</span>
+                <input id="confirmPassword" type="password" autocomplete="new-password" />
+              </label>
+            </div>
+            <p id="changePasswordError" class="form-error" hidden></p>
+            <button id="changePasswordBtn" class="btn primary" type="button">修改主密码</button>
+          </div>
+
+          <div class="card" id="maintenanceCard">
+            <div class="card-head">
+              <div>
+                <h2>密码库维护</h2>
+                <p>密码到期提醒与回收站保留策略。</p>
+              </div>
+            </div>
+
+            <label class="select-row">
+              <span>
+                <strong>密码到期提醒</strong>
+                <small>超过该天数未修改的密码会计入“需要处理”，并在列表里标出；设为 0 关闭提醒。</small>
+              </span>
+              <select id="passwordMaxAgeSelect">
+                <option value="0">关闭提醒</option>
+                <option value="90">90 天</option>
+                <option value="180">180 天</option>
+                <option value="365">1 年</option>
+                <option value="730">2 年</option>
+              </select>
+            </label>
+            <label class="select-row">
+              <span>
+                <strong>回收站保留时间</strong>
+                <small>删除的账号在该天数后自动从回收站清除；设为 0 表示永久保留（仍受 100 条上限约束）。</small>
+              </span>
+              <select id="trashRetentionSelect">
+                <option value="0">永久保留</option>
+                <option value="7">7 天</option>
+                <option value="30">30 天</option>
+                <option value="90">90 天</option>
+                <option value="365">365 天</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="card" id="migrationCard" hidden>
+            <div class="card-head">
+              <div>
+                <h2>密码库格式</h2>
+                <p>v4 使用独立的 VaultKey 加密条目；主密码只用于包装 VaultKey。修改主密码时只重包 VaultKey，不重新加密整个密码库。</p>
+              </div>
+              <span id="migrationTag" class="tag">v4</span>
+            </div>
+            <p id="migrationStatus" class="fineprint"></p>
+            <div id="migrationRollbackRow" hidden>
+              <label class="field">
+                <span>主密码</span>
+                <input id="migrationPassword" type="password" autocomplete="current-password" placeholder="确认回滚到迁移前格式" />
+              </label>
+              <label class="field" id="migrationKeyFileRow" hidden>
+                <span>迁移前的密钥文件</span>
+                <input id="migrationKeyFile" type="file" />
+              </label>
+              <p id="migrationError" class="form-error" hidden></p>
+              <button id="migrationRollbackBtn" class="btn danger-ghost" type="button">回滚到迁移前格式</button>
+            </div>
+            <div class="notice">
+              回滚会恢复迁移前的完整密文备份，下一次解锁会重新迁移。回滚前请确认没有尚未同步的修改。
+            </div>
+          </div>
+
+          <div class="card" id="storageCard">
+            <div class="card-head">
+              <div>
+                <h2>本地存储</h2>
+                <p>扩展在本机占用的存储空间。</p>
+              </div>
+            </div>
+
+            <div id="storageUsage" class="status-box">本地存储：读取中…</div>
+          </div>
+          </div>
+          <div class="tab-panel" data-tab-panel="activity" hidden>
+          <div class="card" id="activityCard">
+            <div class="card-head">
+              <div>
+                <h2>最近活动</h2>
+                <p>只记录本机最近 300 条操作类型与对象名称，不记录密码内容。</p>
+              </div>
+              <button id="activityClearBtn" class="btn subtle" type="button">清空记录</button>
+            </div>
+            <div id="activityList" class="activity-list"></div>
+          </div>
+          </div>
+          <div class="card danger-card">
+            <div class="card-head">
+              <div>
+                <h2>危险操作</h2>
+                <p>以下操作会删除本机密码库，且无法撤销。</p>
+              </div>
+            </div>
+            <div class="button-row">
+              <button id="wipeBtn" class="btn danger" type="button">清空密码库</button>
+              <button id="resetBtn" class="btn danger-ghost" type="button">忘记主密码，重置</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="section-sync" class="section" hidden>
+          <div class="subtabs" role="tablist" aria-label="同步与备份">
+            <button class="subtab active" type="button" role="tab" data-tab="local" aria-selected="true">本机同步 <span class="subtab-badge" data-mirror="syncStateTag" hidden></span></button>
+            <button class="subtab" type="button" role="tab" data-tab="webdav" aria-selected="false">WebDAV <span class="subtab-badge" data-mirror="webdavBackupTag" hidden></span></button>
+            <button class="subtab" type="button" role="tab" data-tab="localdir" aria-selected="false">本地目录 <span class="subtab-badge" data-mirror="localdirBackupTag" hidden></span></button>
+            <button class="subtab" type="button" role="tab" data-tab="s3" aria-selected="false">S3 <span class="subtab-badge" data-mirror="s3BackupTag" hidden></span></button>
+          </div>
+          <div class="tab-panel" data-tab-panel="local">
           <div class="card" id="syncCard">
             <div class="card-head">
               <div>
@@ -450,6 +875,7 @@
               <span id="syncStateTag" class="tag">检测中</span>
             </div>
             <div id="syncStateBox" class="status-box">正在检测本机同步宿主…</div>
+            <div id="syncDataDirBox" class="warning-box" hidden></div>
             <div class="sync-grid">
               <div>
                 <span class="sync-label">上次同步</span>
@@ -499,6 +925,28 @@
               <button id="syncRefreshBtn" class="btn" type="button">重新检测宿主</button>
             </div>
             <div id="syncErrorBox" class="warning-box" hidden></div>
+            <details id="syncDiagnostics" class="sync-diagnostics" hidden>
+              <summary>宿主诊断信息</summary>
+              <dl>
+                <dt>错误代码</dt><dd id="syncDiagCode">—</dd>
+                <dt>原始错误</dt><dd id="syncDiagRaw">—</dd>
+                <dt>宿主数据目录</dt><dd id="syncDiagDataDir">—</dd>
+                <dt>数据目录来源</dt><dd id="syncDiagDataDirSource">—</dd>
+                <dt>远端版本</dt><dd id="syncDiagRevision">—</dd>
+              </dl>
+              <p class="hint">排查时把这段信息截图或复制出来即可。注册表需要同时覆盖 32 位与 64 位视图，并且要写进当前登录用户的配置单元。</p>
+            </details>
+            <div id="syncTakeoverRow" class="sync-takeover" hidden>
+              <span>
+                <strong>改用同步目录里的密码库</strong>
+                <small>用另一个浏览器创建、并已写入本机同步目录的密码库替换当前密码库。替换前会自动保留一份本机快照，可随时恢复。</small>
+              </span>
+              <button id="syncTakeoverBtn" class="btn danger-ghost" type="button">输入原主密码并替换</button>
+              <label class="field" id="syncTakeoverKeyFileRow" hidden>
+                <span>密钥文件（若已启用）</span>
+                <input id="syncTakeoverKeyFile" type="file" accept=".svkey,application/octet-stream" />
+              </label>
+            </div>
             <div id="syncConflictBox" class="warning-box" hidden>
               <strong>检测到同步冲突</strong>
               <p id="syncConflictText">远端和本机都有新的修改，请选择保留哪个版本。</p>
@@ -518,7 +966,8 @@
               同步要求两台浏览器使用相同主密码；首次导入可在解锁页完成。宿主只读写本机同步目录，扩展不会直接访问网络。
             </div>
           </div>
-
+          </div>
+          <div class="tab-panel" data-tab-panel="webdav" hidden>
           <div class="card" id="webdavCard">
             <div class="card-head">
               <div>
@@ -546,9 +995,11 @@
                 <div id="webdavStatus" class="hint"></div>
                 <div class="button-row">
                   <button id="webdavSaveBtn" class="btn primary" type="button">保存 WebDAV 配置</button>
+                  <button id="webdavTestBtn" class="btn subtle" type="button">测试连接</button>
                   <button id="webdavClearBtn" class="btn danger-ghost" type="button" hidden>清除配置</button>
                 </div>
               </div>
+              <div id="webdavTestResult" class="hint"></div>
               <div id="webdavError" class="warning-box" hidden></div>
             </div>
             <div class="webdav-section">
@@ -619,508 +1070,375 @@
               地址和账号只保存在加密密码库中；每条命令临时传给宿主，宿主不会把凭据写入磁盘。地址必须是 HTTPS，本机测试可用 http://127.0.0.1。
             </div>
           </div>
+          </div>
+          <div class="tab-panel" data-tab-panel="localdir" hidden>
+          <div class="card" id="localdirCard">
+            <div class="card-head">
+              <div>
+                <h2>本地目录备份（独立）</h2>
+                <p>通过本机 Native 宿主把加密备份写入指定文件夹，不参与本机实时同步；每次备份同时写入一份按时间命名的历史副本。</p>
+              </div>
+              <span id="localdirBackupTag" class="tag">未配置</span>
+            </div>
+            <div class="webdav-section">
+              <div class="form-grid two">
+                <label class="field span-2">
+                  <span>备份目录（绝对路径）</span>
+                  <input id="localdirDir" type="text" placeholder="D:\SubVaultBackup" autocomplete="off" spellcheck="false" />
+                </label>
+              </div>
+              <div class="webdav-actions">
+                <div id="localdirStatus" class="hint"></div>
+                <div class="button-row">
+                  <button id="localdirSaveBtn" class="btn primary" type="button">保存本地目录配置</button>
+                  <button id="localdirTestBtn" class="btn subtle" type="button">测试目录</button>
+                  <button id="localdirClearBtn" class="btn danger-ghost" type="button" hidden>清除配置</button>
+                </div>
+              </div>
+              <div id="localdirTestResult" class="hint"></div>
+              <div id="localdirError" class="warning-box" hidden></div>
+            </div>
+            <div class="webdav-section">
+              <div class="webdav-actions">
+                <div>
+                  <h3>备份</h3>
+                  <div id="localdirBackupMeta" class="hint"></div>
+                </div>
+                <button id="localdirBackupBtn" class="btn primary" type="button">立即备份到本地目录</button>
+              </div>
+            </div>
+            <div class="webdav-section">
+              <div class="webdav-actions">
+                <div>
+                  <h3>自动备份与历史副本</h3>
+                  <div id="localdirAutoMeta" class="hint"></div>
+                </div>
+                <label class="switch-row">
+                  <span>
+                    <strong>定时自动备份</strong>
+                    <small>解锁状态下按间隔自动上传加密备份。</small>
+                  </span>
+                  <input id="localdirAutoBackup" type="checkbox" data-setting="localdirAutoBackup" />
+                  <span class="switch"></span>
+                </label>
+              </div>
+              <div class="form-grid three">
+                <label class="field">
+                  <span>备份间隔（小时）</span>
+                  <input id="localdirAutoBackupHours" type="number" min="1" max="168" step="1" value="24" />
+                </label>
+                <label class="field">
+                  <span>保留最近份数</span>
+                  <input id="localdirKeepCopies" type="number" min="0" max="200" step="1" value="10" />
+                </label>
+                <label class="field">
+                  <span>删除超过（天）</span>
+                  <input id="localdirArchiveDays" type="number" min="0" max="3650" step="1" value="0" />
+                </label>
+              </div>
+              <div class="webdav-actions">
+                <span class="hint">每次备份会额外上传一份带时间的副本；0 表示不按该条件清理。</span>
+                <div class="button-row">
+                  <button id="localdirHistoryBtn" class="btn ghost" type="button">查看历史副本</button>
+                  <button id="localdirPruneBtn" class="btn ghost" type="button">按规则清理</button>
+                </div>
+              </div>
+              <div id="localdirHistoryList" class="archive-list" hidden></div>
+            </div>
+            <div class="webdav-section">
+              <h3>恢复</h3>
+              <div class="form-grid two">
+                <label class="field span-2">
+                  <span>恢复用主密码</span>
+                  <input id="localdirRestorePassword" type="password" autocomplete="current-password" placeholder="恢复会覆盖当前密码库" />
+                </label>
+                <label class="field span-2">
+                  <span>密钥文件（仅当备份启用时选择）</span>
+                  <input id="localdirRestoreKeyFile" type="file" />
+                </label>
+              </div>
+              <div class="webdav-actions">
+                <span class="hint">恢复后当前密码库会被覆盖，并需要重新解锁。</span>
+                <button id="localdirRestoreBtn" class="btn danger-ghost" type="button">从本地目录恢复</button>
+              </div>
+            </div>
+            <div class="notice">
+              本地目录路径只保存在加密密码库中，宿主只读写该目录下的 subvault 子目录；目录不存在时会自动创建。
+            </div>
+          </div>
+          </div>
+          <div class="tab-panel" data-tab-panel="s3" hidden>
+          <div class="card" id="s3Card">
+            <div class="card-head">
+              <div>
+                <h2>S3 兼容对象存储备份（独立）</h2>
+                <p>支持 AWS S3 与兼容的 S3 API（MinIO、Cloudflare R2 等），由本机宿主签名上传，扩展不直接访问网络。只做加密备份与恢复。</p>
+              </div>
+              <span id="s3BackupTag" class="tag">未配置</span>
+            </div>
+            <div class="webdav-section">
+              <div class="form-grid two">
+                <label class="field span-2">
+                  <span>S3 服务地址（Endpoint）</span>
+                  <input id="s3Endpoint" type="url" placeholder="https://s3.example.com" autocomplete="off" spellcheck="false" />
+                </label>
+                <label class="field">
+                  <span>区域（Region）</span>
+                  <input id="s3Region" type="text" placeholder="us-east-1" autocomplete="off" spellcheck="false" />
+                </label>
+                <label class="field">
+                  <span>存储桶（Bucket）</span>
+                  <input id="s3Bucket" type="text" autocomplete="off" spellcheck="false" />
+                </label>
+                <label class="field">
+                  <span>路径前缀（Prefix）</span>
+                  <input id="s3Prefix" type="text" placeholder="subvault" autocomplete="off" spellcheck="false" />
+                </label>
+                <label class="field">
+                  <span>Access Key</span>
+                  <input id="s3AccessKey" type="text" autocomplete="off" spellcheck="false" />
+                </label>
+                <label class="field span-2">
+                  <span>Secret Key</span>
+                  <input id="s3SecretKey" type="password" autocomplete="new-password" />
+                </label>
+                <label class="check span-2">
+                  <input id="s3PathStyle" type="checkbox" checked />
+                  <span>使用 Path-Style 地址（MinIO 等自建服务通常需要勾选；AWS S3 可取消）</span>
+                </label>
+              </div>
+              <div class="webdav-actions">
+                <div id="s3Status" class="hint"></div>
+                <div class="button-row">
+                  <button id="s3SaveBtn" class="btn primary" type="button">保存 S3 配置</button>
+                  <button id="s3TestBtn" class="btn subtle" type="button">测试连接</button>
+                  <button id="s3ClearBtn" class="btn danger-ghost" type="button" hidden>清除配置</button>
+                </div>
+              </div>
+              <div id="s3TestResult" class="hint"></div>
+              <div id="s3Error" class="warning-box" hidden></div>
+            </div>
+            <div class="webdav-section">
+              <div class="webdav-actions">
+                <div>
+                  <h3>备份</h3>
+                  <div id="s3BackupMeta" class="hint"></div>
+                </div>
+                <button id="s3BackupBtn" class="btn primary" type="button">立即备份到 S3</button>
+              </div>
+            </div>
+            <div class="webdav-section">
+              <div class="webdav-actions">
+                <div>
+                  <h3>自动备份与历史副本</h3>
+                  <div id="s3AutoMeta" class="hint"></div>
+                </div>
+                <label class="switch-row">
+                  <span>
+                    <strong>定时自动备份</strong>
+                    <small>解锁状态下按间隔自动上传加密备份。</small>
+                  </span>
+                  <input id="s3AutoBackup" type="checkbox" data-setting="s3AutoBackup" />
+                  <span class="switch"></span>
+                </label>
+              </div>
+              <div class="form-grid three">
+                <label class="field">
+                  <span>备份间隔（小时）</span>
+                  <input id="s3AutoBackupHours" type="number" min="1" max="168" step="1" value="24" />
+                </label>
+                <label class="field">
+                  <span>保留最近份数</span>
+                  <input id="s3KeepCopies" type="number" min="0" max="200" step="1" value="10" />
+                </label>
+                <label class="field">
+                  <span>删除超过（天）</span>
+                  <input id="s3ArchiveDays" type="number" min="0" max="3650" step="1" value="0" />
+                </label>
+              </div>
+              <div class="webdav-actions">
+                <span class="hint">每次备份会额外上传一份带时间的副本；0 表示不按该条件清理。</span>
+                <div class="button-row">
+                  <button id="s3HistoryBtn" class="btn ghost" type="button">查看历史副本</button>
+                  <button id="s3PruneBtn" class="btn ghost" type="button">按规则清理</button>
+                </div>
+              </div>
+              <div id="s3HistoryList" class="archive-list" hidden></div>
+            </div>
+            <div class="webdav-section">
+              <h3>恢复</h3>
+              <div class="form-grid two">
+                <label class="field span-2">
+                  <span>恢复用主密码</span>
+                  <input id="s3RestorePassword" type="password" autocomplete="current-password" placeholder="恢复会覆盖当前密码库" />
+                </label>
+                <label class="field span-2">
+                  <span>密钥文件（仅当备份启用时选择）</span>
+                  <input id="s3RestoreKeyFile" type="file" />
+                </label>
+              </div>
+              <div class="webdav-actions">
+                <span class="hint">恢复后当前密码库会被覆盖，并需要重新解锁。</span>
+                <button id="s3RestoreBtn" class="btn danger-ghost" type="button">从 S3 恢复</button>
+              </div>
+            </div>
+            <div class="notice">
+              S3 服务地址、Access Key 与 Secret Key 只保存在加密密码库中，每条命令临时传给宿主；Secret Key 不会回显，也不会写入磁盘。地址必须是 HTTPS，本机测试可用 http://127.0.0.1。
+            </div>
+          </div>
+          </div>
+        </section>
+
+        <section id="section-transfer" class="section" hidden>
+          <div class="subtabs" role="tablist" aria-label="导入与分享">
+            <button class="subtab active" type="button" role="tab" data-tab="import" aria-selected="true">导入密码</button>
+            <button class="subtab" type="button" role="tab" data-tab="export" aria-selected="false">导出与备份</button>
+            <button class="subtab" type="button" role="tab" data-tab="share" aria-selected="false">一次性分享</button>
+            <button class="subtab" type="button" role="tab" data-tab="travel" aria-selected="false">旅行模式</button>
+          </div>
+          <div class="tab-panel" data-tab-panel="import">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>导入密码</h2>
+                <p>支持 Chrome / Edge / Firefox / Bitwarden / LastPass / 1Password 导出的 CSV，以及 Bitwarden 未加密 JSON、1Password 1PUX。</p>
+              </div>
+              <span class="tag">CSV · JSON · 1PUX</span>
+            </div>
+            <ol class="steps">
+              <li>在浏览器或密码管理器中导出 CSV / JSON / 1PUX 文件。</li>
+              <li>把文件拖到下方，或点击选择文件。</li>
+              <li>导入后建议删除明文导出文件；SubVault 会先下载导入前加密快照。</li>
+            </ol>
+            <div id="dropZone" class="dropzone">
+              <input id="csvFile" type="file" accept=".csv,.json,.1pux,text/csv,application/json" hidden />
+              <button id="chooseCsvBtn" class="btn primary" type="button">选择导入文件</button>
+              <p>支持 CSV / Bitwarden JSON / 1PUX，或把文件拖到这里</p>
+            </div>
+            <div id="importPreview" class="result preview" hidden></div>
+            <div id="importResult" class="result" hidden></div>
+            <div class="notice">
+              合并规则：默认同一主域下的同一账号只保留“密码记录时间”最新的一条；配置为独立主域后，按每个子域分别合并。
+            </div>
+          </div>
 
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>密钥文件（双因素解锁）</h2>
-                <p>启用后，解锁时必须同时提供主密码和密钥文件。文件内容不会保存到扩展存储，只参与本地密钥派生。</p>
+                <h2>KeePass KDBX</h2>
+                <p>导入 .kdbx 密码库，或把当前账号导出为 KeePass 4 格式。</p>
               </div>
-              <span id="keyFileStatus" class="tag">未启用</span>
+              <span class="tag">互操作</span>
+            </div>
+            <div class="inline-form">
+              <input id="kdbxFile" type="file" accept=".kdbx" />
+              <input id="kdbxPassword" type="password" placeholder="该 KDBX 的密码" autocomplete="off" />
+              <label class="key-file-field">
+                <span>密钥文件（可选）</span>
+                <input id="kdbxKeyFile" type="file" />
+              </label>
+              <button id="kdbxImportBtn" class="btn primary" type="button">导入 KDBX</button>
+            </div>
+            <p id="kdbxError" class="form-error" hidden></p>
+            <div class="inline-form">
+              <input id="kdbxExportPassword" type="password" placeholder="导出密码（至少 10 位）" autocomplete="new-password" />
+              <button id="kdbxExportGenerate" class="btn ghost" type="button" aria-label="生成强随机密码">生成</button>
+              <button id="kdbxExportBtn" class="btn" type="button">导出 KDBX</button>
+            </div>
+            <div class="notice">
+              KDBX 使用 Argon2id 派生密钥；导入时在本地解析，不会上传文件。导出文件请与主密码分开保管。
+            </div>
+          </div>
+          </div>
+          <div class="tab-panel" data-tab-panel="export" hidden>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>加密备份</h2>
+                <p>备份文件本身是 AES-256-GCM 密文，可安全保存到网盘或移动硬盘。</p>
+              </div>
+              <span class="tag">推荐</span>
             </div>
             <label class="field">
-              <span>当前主密码</span>
-              <input id="keyFilePassword" type="password" autocomplete="current-password" placeholder="用于确认身份" />
+              <span>独立备份密码（可选）</span>
+              <div class="secret-row">
+                <input id="exportBackupPassword" type="password" autocomplete="new-password" placeholder="至少 10 位；留空则使用主密码保护" />
+                <button id="exportBackupGenerate" class="btn ghost" type="button" aria-label="生成强随机密码">生成</button>
+              </div>
             </label>
-            <label class="field" id="keyFileCurrentRow" hidden>
-              <span>当前密钥文件</span>
-              <input id="keyFileCurrent" type="file" />
+            <label class="check backup-check">
+              <input id="exportBackupKeyFile" type="checkbox" />
+              <span>同时生成密钥文件（.svkey），导入时必须一并提供</span>
             </label>
             <label class="field">
-              <span>新密钥文件（启用或更换时选择）</span>
-              <input id="keyFileNew" type="file" />
-            </label>
-            <p id="keyFileError" class="form-error" hidden></p>
-            <div class="inline-actions">
-              <button id="keyFileSaveBtn" class="btn primary" type="button">启用 / 更新密钥文件</button>
-              <button id="keyFileDisableBtn" class="btn ghost" type="button" hidden>停用密钥文件</button>
-            </div>
-            <div class="notice">
-              忘记密钥文件将无法解锁；请把密钥文件与主密码分开备份。修改主密码不会改变已启用的密钥文件。
-            </div>
-          </div>
-
-          <div class="card" id="migrationCard" hidden>
-            <div class="card-head">
-              <div>
-                <h2>密码库格式</h2>
-                <p>v4 使用独立的 VaultKey 加密条目；主密码只用于包装 VaultKey。修改主密码时只重包 VaultKey，不重新加密整个密码库。</p>
-              </div>
-              <span id="migrationTag" class="tag">v4</span>
-            </div>
-            <p id="migrationStatus" class="fineprint"></p>
-            <div id="migrationRollbackRow" hidden>
-              <label class="field">
-                <span>主密码</span>
-                <input id="migrationPassword" type="password" autocomplete="current-password" placeholder="确认回滚到迁移前格式" />
-              </label>
-              <label class="field" id="migrationKeyFileRow" hidden>
-                <span>迁移前的密钥文件</span>
-                <input id="migrationKeyFile" type="file" />
-              </label>
-              <p id="migrationError" class="form-error" hidden></p>
-              <button id="migrationRollbackBtn" class="btn danger-ghost" type="button">回滚到迁移前格式</button>
-            </div>
-            <div class="notice">
-              回滚会恢复迁移前的完整密文备份，下一次解锁会重新迁移。回滚前请确认没有尚未同步的修改。
-            </div>
-          </div>
-
-          <div class="card" id="deviceUnlockCard">
-            <div class="card-head">
-              <div>
-                <h2>设备快速解锁</h2>
-                <p>用 Windows 当前用户的 DPAPI 保护一份仅限本机的 VaultKey；不保存主密码，绑定不会同步。</p>
-              </div>
-              <span id="deviceBindTag" class="tag">检测中</span>
-            </div>
-            <p id="deviceBindStatus" class="fineprint"></p>
-            <p id="deviceBindHint" class="fineprint">启用后，锁定时可用本机设备直接解锁。丢失设备绑定或换机器时，仍可用主密码解锁；主密码永远可回退。</p>
-            <p id="deviceBindError" class="form-error" hidden></p>
-            <div class="sync-card-actions">
-              <button id="deviceEnableBtn" class="btn primary" type="button">启用设备快速解锁</button>
-              <button id="deviceDisableBtn" class="btn danger-ghost" type="button" hidden>移除本机绑定</button>
-            </div>
-            <div class="notice">
-              设备绑定只支持 Windows 同步宿主（DPAPI）。绑定文件位于宿主数据目录，不能在其他设备使用；删除密码库或回滚格式会自动移除绑定。
-            </div>
-          </div>
-
-          <div class="card" id="generalCard">
-            <div class="card-head">
-              <div>
-                <h2>通用</h2>
-                <p>这些设置只影响本机 SubVault。</p>
-              </div>
-            </div>
-
-            <label class="select-row">
-              <span>
-                <strong>自动锁定</strong>
-                <small>无操作一段时间后清除内存中的解密密钥。</small>
-              </span>
-              <select id="autoLockSelect">
-                <option value="1">1 分钟</option>
-                <option value="5">5 分钟</option>
-                <option value="15">15 分钟</option>
-                <option value="30">30 分钟</option>
-                <option value="60">60 分钟</option>
-                <option value="0">不按时间锁定（系统锁仍可锁）</option>
-              </select>
-            </label>
-            <p class="muted-text auto-lock-note">自动锁定按“最后一次 SubVault 操作”计时；系统锁屏/系统空闲锁定是独立开关，不受这里的分钟数影响。</p>
-
-            <label class="select-row">
-              <span>
-                <strong>密码到期提醒</strong>
-                <small>超过该天数未修改的密码会计入“需要处理”，并在列表里标出；设为 0 关闭提醒。</small>
-              </span>
-              <select id="passwordMaxAgeSelect">
-                <option value="0">关闭提醒</option>
-                <option value="90">90 天</option>
-                <option value="180">180 天</option>
-                <option value="365">1 年</option>
-                <option value="730">2 年</option>
-              </select>
-            </label>
-
-            <label class="select-row">
-              <span>
-                <strong>回收站保留时间</strong>
-                <small>删除的账号在该天数后自动从回收站清除；设为 0 表示永久保留（仍受 100 条上限约束）。</small>
-              </span>
-              <select id="trashRetentionSelect">
-                <option value="0">永久保留</option>
+              <span>备份有效期</span>
+              <select id="exportBackupExpiry">
+                <option value="0">不过期（推荐长期备份）</option>
+                <option value="1">1 天</option>
                 <option value="7">7 天</option>
                 <option value="30">30 天</option>
                 <option value="90">90 天</option>
-                <option value="365">365 天</option>
               </select>
             </label>
-
-            <label class="check">
-              <input id="allowSequenceSubmit" type="checkbox" data-setting="allowSequenceSubmit" />
-              <span>允许填充序列执行“按 Enter”提交（默认关闭，避免误登录）</span>
-            </label>
-
-            <label class="select-row">
-              <span>
-                <strong>密钥派生算法（KDF）</strong>
-                <small>Argon2id 更抗 GPU 暴力破解（64 MiB 内存、3 轮）；PBKDF2-SHA512 兼容性最好。修改后会在新建密码库或下次修改主密码时生效，已有密码库仍可正常解锁。</small>
-              </span>
-              <select id="kdfSelect">
-                <option value="argon2id">Argon2id（推荐）</option>
-                <option value="pbkdf2">PBKDF2-SHA512</option>
-              </select>
-            </label>
-
-            <label class="select-row">
-              <span>
-                <strong>复制后清除剪贴板</strong>
-                <small>到期后如果剪贴板仍是刚复制的密码，会尝试清空；浏览器不允许读取剪贴板时请用下方按钮。</small>
-              </span>
-              <select id="clipboardClearSelect">
-                <option value="0">不清除</option>
-                <option value="15">15 秒</option>
-                <option value="30">30 秒</option>
-                <option value="60">60 秒</option>
-                <option value="120">120 秒</option>
-              </select>
-            </label>
-
-            <div class="button-row clipboard-row">
-              <button id="clearClipboardBtn" class="btn" type="button">立即清除剪贴板</button>
-              <span class="muted-text">复制密码后建议尽快清除。</span>
+            <div class="notice">
+              设置有效期后，过期时间会绑定到备份密钥派生；文件过期后，即使知道备份密码也无法解密。设置有效期必须填写独立备份密码。
             </div>
-
-            <div id="storageUsage" class="status-box">本地存储：读取中…</div>
-            <div class="button-row clipboard-row">
-              <button id="enableClipboardReadBtn" class="btn" type="button">允许读取剪贴板（自动清除）</button>
-              <span id="clipboardReadStatus" class="muted-text"></span>
+            <div class="notice">
+              备份会包含账号、设置、子域规则和站点忽略列表，但不包含主密码或派生密钥。独立密码会用新的随机盐重新加密，不会保存在扩展里。
             </div>
-
-            <label class="switch-row">
-              <span>
-                <strong>提示保存新登录</strong>
-                <small>点击登录按钮或按 Enter 提交后，询问是否保存到密码库。</small>
-              </span>
-              <input id="savePromptToggle" type="checkbox" data-setting="savePrompt" />
-              <span class="switch"></span>
-            </label>
-
-            <label class="select-row">
-              <span>
-                <strong>保存提示位置</strong>
-                <small>左上 / 右上 / 左下 / 右下 / 居中；账号填入、保存成功等所有页面提示都会跟随此位置。</small>
-              </span>
-              <select id="savePromptPositionSelect">
-                <option value="top-right">右上</option>
-                <option value="top-left">左上</option>
-                <option value="bottom-left">左下</option>
-                <option value="bottom-right">右下</option>
-                <option value="center">居中</option>
-              </select>
-            </label>
-
-            <label class="select-row">
-              <span>
-                <strong>网页动态码提示时长</strong>
-                <small>检测到当前网站有动态码时，在网页右上角显示验证码与复制按钮；到时间后自动收起。</small>
-              </span>
-              <select id="otpToastSecondsSelect">
-                <option value="3">3 秒</option>
-                <option value="5">5 秒</option>
-                <option value="8">8 秒</option>
-                <option value="10">10 秒</option>
-                <option value="15">15 秒</option>
-              </select>
-            </label>
-
-            <label class="select-row">
-              <span>
-                <strong>主题外观</strong>
-                <small>跟随系统 / 浅色 / 深色；同时影响扩展页面、popup 和网页内的填充提示。</small>
-              </span>
-              <select id="themeSelect">
-                <option value="system">跟随系统</option>
-                <option value="light">浅色</option>
-                <option value="dark">深色</option>
-              </select>
-            </label>
-
-            <label class="select-row">
-              <span>
-                <strong>界面材质</strong>
-                <small>纯色 / 磨砂玻璃 / 液态玻璃；影响扩展页面、popup、账号选择框和页面提示。</small>
-              </span>
-              <select id="materialSelect">
-                <option value="solid">经典纯色</option>
-                <option value="glass">磨砂玻璃</option>
-                <option value="liquid">液态玻璃</option>
-              </select>
-            </label>
-
-            <div class="appearance-row">
-              <span class="appearance-copy">
-                <strong>强调色</strong>
-                <small>用于按钮、选中项、输入焦点与页面内填充提示。</small>
-              </span>
-              <div class="accent-picker" id="accentPicker" role="radiogroup" aria-label="强调色">
-                <button class="accent-swatch" type="button" role="radio" data-accent-value="indigo" style="--swatch:#4f46e5" title="靛蓝" aria-label="靛蓝"></button>
-                <button class="accent-swatch" type="button" role="radio" data-accent-value="ocean" style="--swatch:#0284c7" title="海蓝" aria-label="海蓝"></button>
-                <button class="accent-swatch" type="button" role="radio" data-accent-value="emerald" style="--swatch:#059669" title="翡翠" aria-label="翡翠"></button>
-                <button class="accent-swatch" type="button" role="radio" data-accent-value="rose" style="--swatch:#e11d48" title="玫瑰" aria-label="玫瑰"></button>
-                <button class="accent-swatch" type="button" role="radio" data-accent-value="amber" style="--swatch:#d97706" title="琥珀" aria-label="琥珀"></button>
-                <button class="accent-swatch" type="button" role="radio" data-accent-value="violet" style="--swatch:#7c3aed" title="紫罗兰" aria-label="紫罗兰"></button>
-              </div>
+            <div class="notice">
+              勾选密钥文件后，会额外下载一个 40 字节的 .svkey 文件。它不包含密码，但会和备份密码一起参与密钥派生：缺少它或换成别的密钥文件都无法解密，请与备份文件分开存放。
             </div>
-
-            <label class="select-row">
-              <span>
-                <strong>玻璃强度</strong>
-                <small>柔和 / 强 / 极强；仅对磨砂玻璃和液态玻璃生效，强度越高透光与模糊越明显。</small>
-              </span>
-              <select id="glassStrengthSelect">
-                <option value="soft">柔和</option>
-                <option value="strong">强（推荐）</option>
-                <option value="ultra">极强</option>
-              </select>
-            </label>
-
-            <label class="select-row">
-              <span>
-                <strong>界面圆角</strong>
-                <small>柔和 / 圆润 / 方正；影响卡片、弹窗、输入框与按钮。</small>
-              </span>
-              <select id="uiRadiusSelect">
-                <option value="soft">柔和</option>
-                <option value="round">圆润</option>
-                <option value="square">方正</option>
-              </select>
-            </label>
-
-            <label class="switch-row">
-              <span>
-                <strong>显示输入框钥匙按钮</strong>
-                <small>聚焦登录框时显示 SubVault 填充入口。</small>
-              </span>
-              <input id="showIconToggle" type="checkbox" data-setting="showIcon" />
-              <span class="switch"></span>
-            </label>
-
-            <label class="switch-row">
-              <span>
-                <strong>自动填充唯一账号</strong>
-                <small>页面只有一个匹配账号时自动填入，默认关闭。</small>
-              </span>
-              <input id="autoFillToggle" type="checkbox" data-setting="autoFill" />
-              <span class="switch"></span>
-            </label>
-
-            <label class="switch-row">
-              <span>
-                <strong>聚焦时自动弹出账号选择</strong>
-                <small>点击/聚焦登录框后自动打开 popover；不会自动提交。建议删除浏览器自带的已保存密码后再开启。</small>
-              </span>
-              <input id="autoOpenToggle" type="checkbox" data-setting="autoOpenOnFocus" />
-              <span class="switch"></span>
-            </label>
-
-            <label class="switch-row">
-              <span>
-                <strong>窗口失焦时自动隐藏内容</strong>
-                <small>切换到其他窗口、标签页或开发者工具时，用遮罩盖住密码库内容；点击遮罩即可继续。关闭后不再自动遮挡，适合频繁查看或调试时使用。</small>
-              </span>
-              <input id="privacyShieldToggle" type="checkbox" data-setting="privacyShieldOnBlur" />
-              <span class="switch"></span>
-            </label>
-
-            <label class="switch-row">
-              <span>
-                <strong>系统锁屏时立即锁定</strong>
-                <small>使用 chrome.idle 监听系统锁屏，锁屏后立刻清除内存密钥。</small>
-              </span>
-              <input id="lockOnSystemLockToggle" type="checkbox" data-setting="lockOnSystemLock" />
-              <span class="switch"></span>
-            </label>
-
-            <label class="switch-row">
-              <span>
-                <strong>系统空闲时锁定</strong>
-                <small>系统无输入约 1 分钟后锁定；观看视频时可能误触，默认关闭。</small>
-              </span>
-              <input id="lockOnSystemIdleToggle" type="checkbox" data-setting="lockOnSystemIdle" />
-              <span class="switch"></span>
-            </label>
-          </div>
-
-          <div class="card" id="takeoverCard">
-            <div class="card-head">
-              <div>
-                <h2>接管 Chrome 自带密码管理器</h2>
-                <p>SubVault 会标记登录框、清除 Chrome 原生自动填充，并用自己的面板填充。</p>
-              </div>
-              <span id="takeoverBadge" class="tag">检测中</span>
-            </div>
-
-            <label class="switch-row">
-              <span>
-                <strong>启用接管模式</strong>
-                <small>仅当 SubVault 已有当前网站账号时，才清除 Chrome 的自动填充结果。</small>
-              </span>
-              <input id="takeoverToggle" type="checkbox" data-setting="takeoverMode" />
-              <span class="switch"></span>
-            </label>
-
-            <label class="switch-row">
-              <span>
-                <strong>清除 Chrome 原生自动填充</strong>
-                <small>页面加载后，把 Chrome 自动填入的密码清空，交由 SubVault 选择账号。</small>
-              </span>
-              <input id="clearNativeToggle" type="checkbox" data-setting="clearNativeAutofill" />
-              <span class="switch"></span>
-            </label>
-
-            <div class="divider"></div>
-
-            <label class="switch-row">
-              <span>
-                <strong>关闭 Chrome 的“保存密码”提示</strong>
-                <small>通过 chrome.privacy API 修改 Chrome 全局设置，需要你确认。</small>
-              </span>
-              <input id="chromeSaveToggle" type="checkbox" />
-              <span class="switch"></span>
-            </label>
-
-            <div id="takeoverStatus" class="status-box">正在读取 Chrome 设置…</div>
             <div class="button-row">
-              <button id="openChromeSettingsBtn" class="btn" type="button">打开 Chrome 密码设置</button>
-              <button id="restoreChromeBtn" class="btn" type="button" hidden>恢复 Chrome 保存提示</button>
+              <button id="exportBackupBtn" class="btn primary" type="button">导出加密备份</button>
+              <button id="chooseBackupBtn" class="btn" type="button">选择备份文件</button>
+              <input id="backupFile" type="file" accept=".svbak,.json,application/octet-stream,application/json" hidden />
             </div>
-            <div class="warning-box">
-              扩展无法移除输入框内 Chrome 自带的钥匙图标，也无法让 Chrome 彻底停止识别登录表单；接管通过“标记 + 清除原生填充 + 自有面板”实现。关闭 Chrome 保存提示会修改浏览器全局设置，卸载扩展前请先恢复。
+            <div id="backupFileName" class="file-name" hidden></div>
+            <div id="backupHealth" class="status-box">最近备份：尚未记录</div>
+            <div class="button-row">
+              <button id="recoveryKitBtn" class="btn" type="button">下载恢复说明</button>
+              <button id="recoveryKitViewBtn" class="btn" type="button">查看恢复说明</button>
+              <button id="verifyBackupBtn" class="btn" type="button">校验所选备份结构</button>
+            </div>
+            <div class="form-grid two backup-options">
+              <label class="field">
+                <span>恢复方式</span>
+                <select id="backupRestoreMode">
+                  <option value="merge">合并到现有密码库</option>
+                  <option value="replace">覆盖整个密码库</option>
+                </select>
+              </label>
+              <label class="check backup-check">
+                <input id="backupRestoreSettings" type="checkbox" checked />
+                <span>同时恢复设置、子域规则和站点例外</span>
+              </label>
+            </div>
+            <label class="field" id="backupKeyFileRow" hidden>
+              <span>密钥文件（该备份已绑定 .svkey）</span>
+              <input id="backupKeyFile" type="file" accept=".svkey,application/octet-stream" />
+            </label>
+            <div class="inline-form">
+              <input id="backupPassword" type="password" placeholder="备份文件密码（独立密码或主密码）" autocomplete="off" />
+              <button id="importBackupBtn" class="btn" type="button">恢复备份</button>
             </div>
           </div>
 
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>修改主密码</h2>
-                <p>修改后会用新密钥重新加密整个密码库。</p>
+                <h2>导出明文 CSV</h2>
+                <p>格式与 Chrome 兼容，可用于迁移到其他密码管理器。</p>
               </div>
+              <span class="tag danger">明文</span>
             </div>
-            <div class="form-grid">
-              <label class="field">
-                <span>当前主密码</span>
-                <input id="currentPassword" type="password" autocomplete="current-password" />
-              </label>
-              <label class="field">
-                <span>新主密码</span>
-                <input id="newPassword" type="password" autocomplete="new-password" placeholder="至少 10 个字符" />
-              </label>
-              <div class="strength">
-                <div class="strength-bar"><i id="newPasswordStrengthBar"></i></div>
-                <span id="newPasswordStrengthText">未输入</span>
-              </div>
-              <p class="fineprint" id="newPasswordHint" hidden></p>
-              <label class="check" id="newPasswordAckLabel" hidden>
-                <input id="newPasswordAck" type="checkbox" />
-                <span>我了解该主密码强度一般，仍要使用</span>
-              </label>
-              <label class="field">
-                <span>确认新主密码</span>
-                <input id="confirmPassword" type="password" autocomplete="new-password" />
-              </label>
+            <div class="warning-box">
+              CSV 中的密码没有任何加密。导出后请立即转移或删除，不要通过聊天软件或邮件发送。
             </div>
-            <p id="changePasswordError" class="form-error" hidden></p>
-            <button id="changePasswordBtn" class="btn primary" type="button">修改主密码</button>
+            <button id="exportCsvBtn" class="btn" type="button">导出明文 CSV</button>
           </div>
-
-            <div class="generator-card" id="generatorCard">
-              <div class="generator-head">
-                <div class="appearance-copy">
-                  <strong>默认密码生成器</strong>
-                  <small>用于新账号、修改密码和所有“生成强随机密码”按钮；长度 8–128，可组合大小写、数字、符号与易读模式。</small>
-                </div>
-                <button id="generatorPreviewBtn" class="btn" type="button">生成预览</button>
-              </div>
-              <div class="gen-config-grid">
-                <label class="field">
-                  <span>长度</span>
-                  <input id="genLengthInput" type="number" min="8" max="128" step="1" value="20" />
-                </label>
-                <label class="check"><input id="genUpper" type="checkbox" checked /><span>大写 A–Z</span></label>
-                <label class="check"><input id="genLower" type="checkbox" checked /><span>小写 a–z</span></label>
-                <label class="check"><input id="genDigits" type="checkbox" checked /><span>数字 0–9</span></label>
-                <label class="check"><input id="genSymbols" type="checkbox" checked /><span>符号 !@#$</span></label>
-                <label class="check"><input id="genReadable" type="checkbox" checked /><span>易读（排除 1/l/I/0/O）</span></label>
-              </div>
-              <div class="gen-preview-row">
-                <code id="genPreview"><span>点击“生成预览”</span></code>
-                <button id="genCopyBtn" class="btn subtle" type="button">复制</button>
-              </div>
-            </div>
-
-
-          <div class="card danger-card">
-            <div class="card-head">
-              <div>
-                <h2>危险操作</h2>
-                <p>以下操作会删除本机密码库，且无法撤销。</p>
-              </div>
-            </div>
-            <div class="button-row">
-              <button id="wipeBtn" class="btn danger" type="button">清空密码库</button>
-              <button id="resetBtn" class="btn danger-ghost" type="button">忘记主密码，重置</button>
-            </div>
           </div>
-        </section>
-
-        <section id="section-general" class="section" hidden>
-          <div class="card" id="vaultManageCard">
-            <div class="card-head">
-              <div>
-                <h2>密码库</h2>
-                <p>每套密码库有独立主密码与加密数据；本机最多 20 套。</p>
-              </div>
-              <span id="vaultActiveTag" class="tag">当前</span>
-            </div>
-            <div id="vaultManageList" class="vault-manage-list"></div>
-            <div class="inline-form">
-              <input id="newVaultName" type="text" maxlength="60" placeholder="新密码库名称" autocomplete="off" />
-              <input id="newVaultPassword" type="password" placeholder="新密码库主密码（至少 10 位）" autocomplete="new-password" />
-              <button id="newVaultCreateBtn" class="btn primary" type="button">新建密码库</button>
-            </div>
-            <p id="vaultManageError" class="form-error" hidden></p>
-            <div class="notice">切换或新建密码库会先锁定当前库。删除密码库需要再次输入该库主密码。</div>
-          </div>
-          <div class="card" id="profileManageCard">
-            <div class="card-head">
-              <div>
-                <h2>身份资料模板</h2>
-                <p>用于姓名、邮箱、电话、地址等非登录表单；在弹窗中选择模板后一键填充。</p>
-              </div>
-            </div>
-            <label class="field">
-              <span>模板</span>
-              <select id="profileSelectOptions">
-                <option value="">新建资料</option>
-              </select>
-            </label>
-            <div class="form-grid two">
-              <label class="field"><span>模板名称</span><input id="profileName" type="text" maxlength="60" placeholder="例如：个人资料" /></label>
-              <label class="field"><span>姓名</span><input id="profileFullName" type="text" maxlength="200" /></label>
-              <label class="field"><span>邮箱</span><input id="profileEmail" type="email" maxlength="200" /></label>
-              <label class="field"><span>电话</span><input id="profilePhone" type="tel" maxlength="60" /></label>
-              <label class="field"><span>公司</span><input id="profileCompany" type="text" maxlength="200" /></label>
-              <label class="field"><span>网站</span><input id="profileWebsite" type="url" maxlength="300" /></label>
-            </div>
-            <label class="field"><span>地址</span><textarea id="profileAddress" rows="2" maxlength="500"></textarea></label>
-            <label class="field"><span>备注</span><textarea id="profileNotes" rows="2" maxlength="2000"></textarea></label>
-            <div class="button-row">
-              <button id="profileSaveBtn" class="btn primary" type="button">保存资料模板</button>
-              <button id="profileDeleteBtn" class="btn danger-ghost" type="button" hidden>删除</button>
-            </div>
-            <p id="profileError" class="form-error" hidden></p>
-            <div class="notice">资料模板与账号一起加密保存在本机，不会上传。</div>
-          </div>
-        </section>
-
-        <section id="section-takeover" class="section" hidden></section>
-
-        <section id="section-sync" class="section" hidden></section>
-
-        <section id="section-share" class="section" hidden>
+          <div class="tab-panel" data-tab-panel="share" hidden>
           <div class="card">
             <div class="card-head">
               <div>
@@ -1186,7 +1504,8 @@
               分享文件用独立密码加密；导入后不会自动保存，仍会在预览中逐条确认。离线文件无法真正“阅后即焚”，请在过期后删除。
             </div>
           </div>
-
+          </div>
+          <div class="tab-panel" data-tab-panel="travel" hidden>
           <div class="card" id="travelCard">
             <div class="card-head">
               <div>
@@ -1246,9 +1565,86 @@
               旅行模式只在本机生效，不会同步到其他设备；已解锁的密码库仍包含隐藏条目，无法对抗持有主密码的攻击者。
             </div>
           </div>
+          </div>
         </section>
 
-        <section id="section-language" class="section" hidden>
+        <section id="section-preferences" class="section" hidden>
+          <div class="subtabs" role="tablist" aria-label="外观与关于">
+            <button class="subtab active" type="button" role="tab" data-tab="appearance" aria-selected="true">外观</button>
+            <button class="subtab" type="button" role="tab" data-tab="language" aria-selected="false">语言与格式</button>
+            <button class="subtab" type="button" role="tab" data-tab="notify" aria-selected="false">提示消息</button>
+            <button class="subtab" type="button" role="tab" data-tab="about" aria-selected="false">关于</button>
+          </div>
+          <div class="tab-panel" data-tab-panel="appearance">
+          <div class="card" id="appearanceCard">
+            <div class="card-head">
+              <div>
+                <h2>外观</h2>
+                <p>主题、材质、强调色与圆角；同时影响扩展页面、popup 和网页内提示。</p>
+              </div>
+            </div>
+
+            <label class="select-row">
+              <span>
+                <strong>主题外观</strong>
+                <small>跟随系统 / 浅色 / 深色；同时影响扩展页面、popup 和网页内的填充提示。</small>
+              </span>
+              <select id="themeSelect">
+                <option value="system">跟随系统</option>
+                <option value="light">浅色</option>
+                <option value="dark">深色</option>
+              </select>
+            </label>
+            <label class="select-row">
+              <span>
+                <strong>界面材质</strong>
+                <small>纯色 / 磨砂玻璃 / 液态玻璃；影响扩展页面、popup、账号选择框和页面提示。</small>
+              </span>
+              <select id="materialSelect">
+                <option value="solid">经典纯色</option>
+                <option value="glass">磨砂玻璃</option>
+                <option value="liquid">液态玻璃</option>
+              </select>
+            </label>
+            <div class="appearance-row">
+              <span class="appearance-copy">
+                <strong>强调色</strong>
+                <small>用于按钮、选中项、输入焦点与页面内填充提示。</small>
+              </span>
+              <div class="accent-picker" id="accentPicker" role="radiogroup" aria-label="强调色">
+                <button class="accent-swatch" type="button" role="radio" data-accent-value="indigo" style="--swatch:#4f46e5" title="靛蓝" aria-label="靛蓝"></button>
+                <button class="accent-swatch" type="button" role="radio" data-accent-value="ocean" style="--swatch:#0284c7" title="海蓝" aria-label="海蓝"></button>
+                <button class="accent-swatch" type="button" role="radio" data-accent-value="emerald" style="--swatch:#059669" title="翡翠" aria-label="翡翠"></button>
+                <button class="accent-swatch" type="button" role="radio" data-accent-value="rose" style="--swatch:#e11d48" title="玫瑰" aria-label="玫瑰"></button>
+                <button class="accent-swatch" type="button" role="radio" data-accent-value="amber" style="--swatch:#d97706" title="琥珀" aria-label="琥珀"></button>
+                <button class="accent-swatch" type="button" role="radio" data-accent-value="violet" style="--swatch:#7c3aed" title="紫罗兰" aria-label="紫罗兰"></button>
+              </div>
+            </div>
+            <label class="select-row">
+              <span>
+                <strong>玻璃强度</strong>
+                <small>柔和 / 强 / 极强；仅对磨砂玻璃和液态玻璃生效，强度越高透光与模糊越明显。</small>
+              </span>
+              <select id="glassStrengthSelect">
+                <option value="soft">柔和</option>
+                <option value="strong">强（推荐）</option>
+                <option value="ultra">极强</option>
+              </select>
+            </label>
+            <label class="select-row">
+              <span>
+                <strong>界面圆角</strong>
+                <small>柔和 / 圆润 / 方正；影响卡片、弹窗、输入框与按钮。</small>
+              </span>
+              <select id="uiRadiusSelect">
+                <option value="soft">柔和</option>
+                <option value="round">圆润</option>
+                <option value="square">方正</option>
+              </select>
+            </label>
+          </div>
+          </div>
+          <div class="tab-panel" data-tab-panel="language" hidden>
           <div class="card">
             <div class="card-head">
               <div>
@@ -1269,9 +1665,124 @@
             </label>
             <p class="muted-text">日期时间：<span id="formatSample">—</span></p>
           </div>
-        </section>
+          </div>
+          <div class="tab-panel" data-tab-panel="notify" hidden>
+          <div class="card" id="notifyCard">
+            <div class="card-head">
+              <div>
+                <h2>提示消息</h2>
+                <p>按类别选择要显示哪些提示。关闭只隐藏提示，不影响保存、填充、同步和备份本身。</p>
+              </div>
+            </div>
 
-        <section id="section-about" class="section" hidden>
+            <div class="inline-actions notify-presets">
+              <button class="btn ghost" type="button" data-notify-preset="all">全部显示</button>
+              <button class="btn ghost" type="button" data-notify-preset="save">仅保存相关提示</button>
+              <button class="btn ghost" type="button" data-notify-preset="none">全部静默</button>
+            </div>
+
+            <label class="switch-row">
+              <span>
+                <strong>新增账号保存提示</strong>
+                <small>登录或注册成功提交后弹出“保存登录信息？”横幅；关闭后不再为新账号弹出保存横幅，但不会自动保存。</small>
+              </span>
+              <input type="checkbox" data-notify="saveNew" />
+              <span class="switch"></span>
+            </label>
+
+            <label class="switch-row">
+              <span>
+                <strong>更新已有账号提示</strong>
+                <small>登录成功且密码有变化时弹出“更新登录密码？”横幅；关闭后仍会正常填充旧密码，只是不再询问更新。</small>
+              </span>
+              <input type="checkbox" data-notify="saveUpdate" />
+              <span class="switch"></span>
+            </label>
+
+            <label class="switch-row">
+              <span>
+                <strong>保存结果提示</strong>
+                <small>保存、更新或恢复账号后显示的轻提示（toast）。</small>
+              </span>
+              <input type="checkbox" data-notify="saveResult" />
+              <span class="switch"></span>
+            </label>
+
+            <label class="switch-row">
+              <span>
+                <strong>填充提示</strong>
+                <small>填入账号、密码、动态码或身份资料后的提示；关闭后填充照常进行。</small>
+              </span>
+              <input type="checkbox" data-notify="fill" />
+              <span class="switch"></span>
+            </label>
+
+            <label class="switch-row">
+              <span>
+                <strong>复制提示</strong>
+                <small>复制密码、动态码、别名或历史密码后的提示；剪贴板清除仍会执行。</small>
+              </span>
+              <input type="checkbox" data-notify="copy" />
+              <span class="switch"></span>
+            </label>
+
+            <label class="switch-row">
+              <span>
+                <strong>生成提示</strong>
+                <small>生成随机密码或动态码时的提示；关闭后生成与填入照常进行。</small>
+              </span>
+              <input type="checkbox" data-notify="generate" />
+              <span class="switch"></span>
+            </label>
+
+            <label class="switch-row">
+              <span>
+                <strong>备份与恢复提示</strong>
+                <small>WebDAV 备份、快照、历史副本清理与备份恢复的结果提示。</small>
+              </span>
+              <input type="checkbox" data-notify="backup" />
+              <span class="switch"></span>
+            </label>
+
+            <label class="switch-row">
+              <span>
+                <strong>同步提示</strong>
+                <small>本机同步、同步目录导入与冲突处理的结果提示。</small>
+              </span>
+              <input type="checkbox" data-notify="sync" />
+              <span class="switch"></span>
+            </label>
+
+            <label class="switch-row">
+              <span>
+                <strong>导入导出提示</strong>
+                <small>KDBX / CSV 导入导出、分享与密钥文件相关提示。</small>
+              </span>
+              <input type="checkbox" data-notify="transfer" />
+              <span class="switch"></span>
+            </label>
+
+            <label class="switch-row">
+              <span>
+                <strong>安全提示</strong>
+                <small>锁定、解锁、主密码修改、设备快速解锁、旅行模式与清空操作提示。</small>
+              </span>
+              <input type="checkbox" data-notify="security" />
+              <span class="switch"></span>
+            </label>
+
+            <label class="switch-row">
+              <span>
+                <strong>其他提示</strong>
+                <small>未归入以上分类的提示，例如“设置已保存”。</small>
+              </span>
+              <input type="checkbox" data-notify="other" />
+              <span class="switch"></span>
+            </label>
+
+          </div>
+          </div>
+          <div class="tab-panel" data-tab-panel="about" hidden>
           <div class="card about-hero">
             <div class="logo large" aria-hidden="true">S</div>
             <div>
@@ -1279,6 +1790,7 @@
               <p>一个只在本机运行的 Chromium 密码管理器。</p>
             </div>
           </div>
+
           <div class="card">
             <h2>数据与隐私</h2>
             <ul class="about-list">
@@ -1289,6 +1801,7 @@
               <li>加密备份可以复制到其他设备，但需要备份文件创建时的主密码才能解密。</li>
             </ul>
           </div>
+
           <div class="card">
             <h2>权限说明</h2>
             <ul class="about-list">
@@ -1301,6 +1814,7 @@
               <li>网页访问权限：在 http/https 登录框中提供填充入口；不读取页面其他内容。</li>
             </ul>
           </div>
+
           <div class="card">
             <h2>已知边界</h2>
             <ul class="about-list">
@@ -1311,6 +1825,7 @@
               <li>所有账号数据都通过 DOM 文本节点写入页面，不使用 innerHTML 拼接用户数据。</li>
               <li>扩展没有任意文件系统路径：数据在扩展存储中，导出文件由浏览器下载目录管理。</li>
             </ul>
+          </div>
           </div>
         </section>
       </main>
@@ -1387,6 +1902,14 @@
           <button id="gateDeviceUnlockBtn" class="btn ghost block" type="button" hidden>使用本机设备解锁</button>
           <p id="gateDeviceHint" class="hint" hidden></p>
           <button id="gateUnlockBtn" class="btn primary block" type="submit">解锁</button>
+          <div id="gateTakeoverBox" class="gate-takeover" hidden>
+            <p>本机同步目录里还有另一个密码库（来自另一台浏览器）。</p>
+            <label class="field" id="gateTakeoverKeyFileRow" hidden>
+              <span>密钥文件（若已启用）</span>
+              <input id="gateTakeoverKeyFile" type="file" accept=".svkey,application/octet-stream" />
+            </label>
+            <button id="gateTakeoverBtn" class="btn secondary block" type="button">改用同步目录里的密码库</button>
+          </div>
         </form>
 
         <form id="gateSetupForm" class="gate-form" hidden>
@@ -1455,6 +1978,11 @@
           </label>
         </div>
         <div id="entryPolicyHint" class="policy-hint"></div>
+        <label class="field">
+          <span>其他网址（可选，每行一个）</span>
+          <textarea id="entryUrls" rows="2" autocomplete="off" placeholder="https://www.example.com/login&#10;https://app.example.net"></textarea>
+          <small class="muted-text">同一个账号可匹配多个网站；在任意一个网址的登录框都会提供填充。</small>
+        </label>
         <div class="form-grid two">
           <label class="field">
             <span>用户名</span>
@@ -1510,6 +2038,33 @@
           <input id="entryFavorite" type="checkbox" />
           <span>收藏此账号（列表中优先显示）</span>
         </label>
+        <div class="entry-extras">
+          <div class="extras-head">
+            <strong>自定义字段</strong>
+            <button id="entryAddCustomField" class="btn subtle" type="button">添加字段</button>
+          </div>
+          <div id="entryCustomFields" class="custom-fields"></div>
+          <p class="muted-text">标签和值随密码库加密保存；勾选“敏感”后默认遮罩显示。最多 30 项。</p>
+        </div>
+        <div class="form-grid two">
+          <label class="field">
+            <span>过期日期（可选）</span>
+            <input id="entryExpiresAt" type="date" />
+          </label>
+          <label class="check">
+            <input id="entryRequireReauth" type="checkbox" />
+            <span>填充前再次验证主密码（验证后 5 分钟内有效）</span>
+          </label>
+        </div>
+        <div class="entry-extras">
+          <div class="extras-head">
+            <strong>附件</strong>
+            <button id="entryAddAttachment" class="btn subtle" type="button">添加附件</button>
+            <input id="entryAttachmentInput" type="file" multiple hidden />
+          </div>
+          <div id="entryAttachments" class="attachment-list"></div>
+          <p class="muted-text">单个附件最大 256 KB，每个账号最多 10 个，随密码库一起加密。</p>
+        </div>
         <div class="form-grid two">
           <label class="field">
             <span>动态码类型</span>
@@ -1620,7 +2175,12 @@
           <div id="totpMeta" class="muted-text"></div>
           <div class="button-row">
             <button id="totpCopyBtn" class="btn primary" type="button">复制动态码</button>
+            <button id="totpQrBtn" class="btn subtle" type="button">导出二维码</button>
             <button id="totpNextBtn" class="btn subtle" type="button" hidden>生成下一个（计数器 +1）</button>
+          </div>
+          <div id="totpQrBox" class="totp-qr-box" hidden>
+            <canvas id="totpQrCanvas" width="240" height="240"></canvas>
+            <p class="muted-text">用手机验证器扫描即可导入此账号的动态码；二维码包含密钥，请勿分享或截图外传。</p>
           </div>
         </div>
     </dialog>
@@ -1633,6 +2193,16 @@
       <div class="dialog-body">
         <p class="danger-message">历史密码仍是敏感信息；确认不需要后再关闭。</p>
         <div id="historyList" class="history-list"></div>
+      </div>
+    </dialog>
+
+    <dialog id="attachmentsDialog" class="dialog small">
+      <div class="dialog-head">
+        <h3>账号附件</h3>
+        <button id="attachmentsClose" class="icon-btn" type="button" aria-label="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div id="attachmentsList" class="attachment-list"></div>
       </div>
     </dialog>
 

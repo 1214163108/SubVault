@@ -6,7 +6,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 ROOT = Path(__file__).resolve().parent.parent
 HOST = ROOT / "native-host"
 BIN = ROOT / "dist" / "native-host"
-OUT = ROOT / "dist" / "subvault-sync-host-1.5.5.zip"
+OUT = ROOT / "dist" / "subvault-sync-host-1.6.0.zip"
 
 # (archive name, source path, executable)
 FILES = [
@@ -17,13 +17,18 @@ FILES = [
     ("subvault-sync-darwin-amd64", BIN / "subvault-sync-darwin-amd64", True),
     ("subvault-sync-darwin-arm64", BIN / "subvault-sync-darwin-arm64", True),
     ("install-host.ps1", HOST / "install-host.ps1", False),
+    ("install-host.bat", HOST / "install-host.bat", False),
     ("uninstall-host.ps1", HOST / "uninstall-host.ps1", False),
+    ("uninstall-host.bat", HOST / "uninstall-host.bat", False),
+    ("diagnose-host.ps1", HOST / "diagnose-host.ps1", False),
+    ("diagnose-host.bat", HOST / "diagnose-host.bat", False),
     ("install-host.sh", HOST / "install-host.sh", True),
     ("uninstall-host.sh", HOST / "uninstall-host.sh", True),
     ("build-host.sh", HOST / "build-host.sh", True),
     ("README.txt", HOST / "README.txt", False),
     ("extension-id.txt", HOST / "extension-id.txt", False),
     ("go/main.go", HOST / "go" / "main.go", False),
+    ("go/backup_transports.go", HOST / "go" / "backup_transports.go", False),
     ("go/go.mod", HOST / "go" / "go.mod", False),
 ]
 

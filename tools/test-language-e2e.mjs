@@ -65,9 +65,9 @@ try {
   result.checks.popupEnglish = popupEn.includes('Add account');
 
   await options.reload();
-  await options.waitForTimeout(800);
+  await options.waitForFunction(() => document.body.innerText.includes('Import & share'), null, { timeout: 8000 }).catch(() => {});
   const optionsEn = await options.locator('body').innerText();
-  result.checks.optionsEnglish = optionsEn.includes('Import & export');
+  result.checks.optionsEnglish = optionsEn.includes('Import & share');
 
   const switchLanguage = async (value) => {
     await options.evaluate((next) => {
@@ -79,14 +79,15 @@ try {
   };
 
   await switchLanguage('zh-CN');
+  await options.waitForFunction(() => document.body.innerText.includes('导入与分享'), null, { timeout: 8000 }).catch(() => {});
   const optionsZh = await options.locator('body').innerText();
-  result.checks.optionsChinese = optionsZh.includes('导入与导出') && optionsZh.includes('密码库');
-  result.checks.optionsChineseHasEnglish = optionsZh.includes('Import & export');
+  result.checks.optionsChinese = optionsZh.includes('导入与分享') && optionsZh.includes('填充与保存');
+  result.checks.optionsChineseHasEnglish = optionsZh.includes('Import & share');
   result.checks.documentLangZh = await options.evaluate(() => document.documentElement.lang);
 
   await switchLanguage('en');
   const optionsEnAgain = await options.locator('body').innerText();
-  result.checks.optionsEnglishAgain = optionsEnAgain.includes('Import & export');
+  result.checks.optionsEnglishAgain = optionsEnAgain.includes('Import & share');
 
   await options.evaluate(() =>
     chrome.runtime.sendMessage({

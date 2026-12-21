@@ -82,7 +82,7 @@ try {
   result.options = {
     gateHidden: await options.locator('#gate').isHidden().catch(() => null),
     textHead: optionsText.replace(/\s+/g, ' ').slice(0, 260),
-    hasImportExport: optionsText.includes('Import & export'),
+    hasImportExport: optionsText.includes('Import & share'),
     hasAutoLock: securityText.includes('Auto-lock'),
     hasSecurity: optionsText.includes('Security'),
     leftoverSample: (optionsText.match(/[\u4e00-\u9fff]{2,}/g) || []).slice(0, 8),

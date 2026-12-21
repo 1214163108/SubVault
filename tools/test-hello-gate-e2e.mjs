@@ -45,15 +45,20 @@ const result = {};
 await send({ type: 'SV_SETUP', password: MASTER });
 await send({
   type: 'SV_SET_SETTINGS',
-  settings: { lockOnSystemLock: false, lockOnSystemIdle: false, autoLockMinutes: 0 },
+  settings: { lockOnSystemLock: false, lockOnSystemIdle: false, autoLockMinutes: 0, privacyShieldOnBlur: false },
 });
 await send({ type: 'SV_ADD_ENTRY', entry: { host: 'example.com', username: 'alice', password: 'alice-secret' } });
 await options.reload();
 await options.waitForSelector('#gate', { state: 'hidden' });
 await options.click('[data-section="security"]');
+await options.click('#section-security .subtab[data-tab="crypto"]');
 await options.waitForTimeout(500);
 await options.click('#deviceEnableBtn');
-await options.waitForTimeout(800);
+for (let attempt = 0; attempt < 40; attempt += 1) {
+  const probe = await send({ type: 'SV_DEVICE_STATUS' });
+  if (probe?.exists) break;
+  await options.waitForTimeout(250);
+}
 result.afterEnable = await send({ type: 'SV_DEVICE_STATUS' });
 result.credentialStored = Boolean(result.afterEnable?.credentialId);
 result.createCalls = await options.evaluate(() => window.__hello?.create || 0);

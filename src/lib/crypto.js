@@ -362,6 +362,24 @@ export function passwordStrength(password) {
   return { score: 4, label: '很强' };
 }
 
+/**
+ * SHA-1 hex digest, used only for local offline breach-dictionary matching
+ * (SHA-1 is the format of public breach hash lists; it is never used for
+ * password storage or key derivation).
+ */
+export async function sha1Hex(value) {
+  const data =
+    value instanceof Uint8Array
+      ? value
+      : value instanceof ArrayBuffer
+        ? new Uint8Array(value)
+        : new TextEncoder().encode(String(value ?? ''));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-1', data));
+  let out = '';
+  for (const byte of digest) out += byte.toString(16).padStart(2, '0');
+  return out;
+}
+
 export async function sha256Hex(value) {
   const data =
     value instanceof Uint8Array

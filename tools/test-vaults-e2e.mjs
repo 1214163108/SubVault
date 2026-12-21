@@ -41,7 +41,8 @@ await send({ type: 'SV_SETUP', password: MASTER });
 await send({ type: 'SV_SET_SETTINGS', settings: { lockOnSystemLock: false, lockOnSystemIdle: false, autoLockMinutes: 0 } });
 await options.reload();
 await options.waitForSelector('#gate', { state: 'hidden' });
-await options.click('[data-section="general"]');
+await options.click('[data-section="security"]');
+await options.click('#section-security .subtab[data-tab="crypto"]');
 await options.waitForSelector('.vault-manage-row');
 result.initialRows = await options.locator('.vault-manage-row').count();
 
@@ -62,7 +63,8 @@ const afterAdd = await send({ type: 'SV_GET_STATUS' });
 result.workActiveDiffers = afterAdd.activeVaultId !== 'default';
 result.workCount = afterAdd.vaults?.length;
 
-await options.click('[data-section="general"]');
+await options.click('[data-section="security"]');
+await options.click('#section-security .subtab[data-tab="crypto"]');
 await options.waitForSelector('.vault-manage-row');
 result.rowsAfterCreate = await options.locator('.vault-manage-row').count();
 await options.locator('.vault-manage-row[data-vault-id="default"] button', { hasText: '切换' }).click();
@@ -75,7 +77,8 @@ const defaultState = await send({ type: 'SV_GET_STATUS' });
 result.defaultActive = defaultState.activeVaultId === 'default';
 result.defaultMatches = defaultState.matches?.length || 0;
 
-await options.click('[data-section="general"]');
+await options.click('[data-section="security"]');
+await options.click('#section-security .subtab[data-tab="crypto"]');
 await options.waitForSelector('.vault-manage-row');
 const workRow = options.locator('.vault-manage-row').filter({ hasText: '工作库' });
 await workRow.locator('button', { hasText: '删除' }).click();

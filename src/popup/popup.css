@@ -539,6 +539,21 @@ textarea {
   line-height: 1.5;
 }
 
+.gate-takeover {
+  margin-top: 12px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+.gate-takeover p {
+  margin: 0 0 9px;
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+  color: var(--text);
+}
+
 .btn {
   border: 1px solid var(--line);
   background: var(--surface);
@@ -1489,3 +1504,71 @@ a:focus-visible,
   outline: 3px solid color-mix(in srgb, var(--accent) 55%, transparent);
   outline-offset: 2px;
 }
+
+/* v2.7: vault search, advanced entry fields, reauth dialog */
+.popup-search { margin: 8px 0 10px; }
+.popup-search input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: var(--radius-field);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-md);
+}
+.popup-advanced {
+  margin-top: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-field);
+  padding: 6px 10px;
+}
+.popup-advanced > summary {
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--muted);
+}
+.popup-advanced[open] > summary { margin-bottom: 8px; }
+.field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+/* v2.8.0 — popup tabs */
+.popup-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  margin: 10px 0;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface-2);
+  flex: none;
+}
+.popup-tab {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-base);
+  font-weight: 650;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.popup-tab:hover { color: var(--text); }
+.popup-tab.active { background: var(--surface); color: var(--accent); box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12); }
+.popup-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.popup-panel { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.popup-panel[hidden] { display: none; }
+.popup-panel > * { flex: none; }
+.popup-panel > .entry-list { flex: 1; min-height: 0; overflow-y: auto; }
+#vaultView .popup-panel > .actions-row { margin-top: 0; }
+#vaultView .popup-panel > .quick-gen { margin-top: 0; }
+#vaultView .popup-panel > .popup-search { margin-top: 0; }
+.tools-link { margin-top: 10px; }
+.search-hint { margin: 2px 2px 8px; }
+#searchSummary { margin: 0 2px 6px; }

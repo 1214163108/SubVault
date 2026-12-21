@@ -11,11 +11,9 @@
  *  - import/export CSV and encrypted backups
  */
 
-// Static import: MV3 service workers disallow dynamic import(); this exposes
-// the bundled zxcvbn estimator on the global object before validation runs.
-import '../vendor/zxcvbn.js';
 import { bindKdfToExpiry } from '../lib/share.js';
 import { packContainer, unpackContainer } from '../lib/container.js';
+import { normalizeNotify, notifyEnabled } from '../lib/notify.js';
 
 import {
   KDF_ITERATIONS,
@@ -43,7 +41,9 @@ import {
   randomId,
   passwordStrength,
   sha256Hex,
+  sha1Hex,
 } from '../lib/crypto.js';
+import { parseBreachDictionary } from '../lib/breach.js';
 import {
   hostFromUrl,
   isHostIsolated,
@@ -67,9 +67,28 @@ import {
   normalizeTotpSecret,
   parseOtpAuthUri,
 } from '../lib/totp.js';
-import { generatePassword } from '../lib/generator.js';
+import { generatePassword, generatePassphrase } from '../lib/generator.js';
+import { entryMatchesQuery } from '../lib/search.js';
+import {
+  LIMITS,
+  clampText,
+  daysUntilExpiry,
+  expiryStatus,
+  moveEntriesToTrash,
+  normalizeAttachments,
+  normalizeCustomFields,
+  normalizeEntryInput,
+  normalizeExpiresAt,
+  normalizeTags,
+  normalizeTrashRetention,
+  pruneTrash,
+  pushPasswordHistory,
+  safeEntry,
+  sortEntries,
+  trashSummary,
+} from '../lib/entry-model.js';
 import { isWeakPasswordHash } from '../vendor/weak-passwords.js';
-import { evaluateMasterPassword } from '../lib/strength.js';
+import { masterPasswordPolicyError } from '../lib/master-policy.js';
 
 const AAD = 'subvault:vault:v1';
 const VAULT_CIPHER = 'AES-GCM';
@@ -85,6 +104,9 @@ const STORAGE = {
   activeVault: 'activeVaultId',
   settings: 'settings',
   session: 'session',
+  // Copy of the unlocked session kept in storage.local while "never lock" (-1)
+  // is active, so the vault stays unlocked across browser / computer restarts.
+  persistentSession: 'neverLockSession',
   pending: 'pending',
   ignores: 'saveIgnores',
   takeover: 'takeoverState',
@@ -95,17 +117,7 @@ const STORAGE = {
   webdavBackupMeta: 'webdavBackupMeta',
   travelMode: 'travelMode',
   customPsl: 'customPsl',
-};
-const LIMITS = {
-  entries: 5000,
-  pending: 20,
-  pendingTtlMs: 15 * 60 * 1000,
-  title: 200,
-  username: 320,
-  password: 4096,
-  notes: 5000,
-  url: 2000,
-  totp: 128,
+  activityLog: 'activityLog',
 };
 const DEFAULT_SETTINGS = {
   autoLockMinutes: 15,
@@ -141,8 +153,17 @@ const DEFAULT_SETTINGS = {
   webdavAutoBackupHours: 24,
   webdavKeepCopies: 10,
   webdavArchiveDays: 0,
+  localdirAutoBackup: false,
+  localdirAutoBackupHours: 24,
+  localdirKeepCopies: 10,
+  localdirArchiveDays: 0,
+  s3AutoBackup: false,
+  s3AutoBackupHours: 24,
+  s3KeepCopies: 10,
+  s3ArchiveDays: 0,
   syncTransport: 'host',
   uiLanguage: 'auto',
+  notify: normalizeNotify(null),
   generatorOptions: {
     length: 20,
     lower: true,
@@ -151,12 +172,26 @@ const DEFAULT_SETTINGS = {
     symbols: true,
     pin: false,
     readable: true,
+    mode: 'password',
+    words: 5,
+    separator: '-',
+    capitalize: true,
+    includeNumber: true,
   },
+  generatorSiteRules: {},
+  savedViews: [],
 };
 const ALARM_NAME = 'subvault-auto-lock';
 const LOCK_ALARM_NAME = 'subvault-lock-at';
 const SYNC_ALARM_NAME = 'subvault-sync-poll';
 const WEBDAV_BACKUP_ALARM = 'subvault-webdav-backup';
+const BACKUP_ALARM_NAMES = {
+  webdav: WEBDAV_BACKUP_ALARM,
+  localdir: 'subvault-localdir-backup',
+  s3: 'subvault-s3-backup',
+};
+const BACKUP_PROVIDERS = ['webdav', 'localdir', 's3'];
+const BACKUP_LABELS = { webdav: 'WebDAV', localdir: '本地目录', s3: 'S3 兼容存储' };
 const SYNC_TRIGGERS = ['realtime', 'interval', 'scheduled', 'unlock', 'manual'];
 
 /** @type {{key: CryptoKey, keyJwk: any, kdf: any, data: any, lastActivity: number}|null} */
@@ -165,9 +200,16 @@ let vaultIndexCache = null;
 let vaultIndexReady = null;
 let activeVaultId = DEFAULT_VAULT_ID;
 let session = null;
+// Bumped by every lock/wipe. A loadSession() that started before the bump must
+// not install its decrypted vault afterwards (it would resurrect the session).
+let sessionGeneration = 0;
+// Non-zero while lockVault()/wipeVault() is clearing the session; loadSession()
+// must not install a vault that it decrypted while a lock was in progress.
+let lockInProgress = 0;
 let settingsCache = null;
 let loadingPromise = null;
 let lastSessionPersist = 0;
+let sessionPersistChain = Promise.resolve();
 let opQueue = Promise.resolve();
 
 /* Local native sync state. The host only stores an encrypted blob + settings. */
@@ -186,12 +228,23 @@ const syncInfo = {
   lastDirection: '',
   lastError: '',
   lastErrorCode: '',
+  lastErrorRaw: '',
   conflict: null,
   failures: 0,
   retryAt: 0,
   transport: 'host',
   configured: true,
   etag: '',
+  dataDir: '',
+  dataDirSource: '',
+  dataDirFallbackReason: '',
+  // Creation timestamp of the remote vault as last observed. 0 means "unknown,
+  // probe before trusting it". Used to stop a local vault from overwriting a
+  // different remote vault without paying for a full pull on every save.
+  remoteIdentity: 0,
+  remoteIdentityRevision: -1,
+  remoteIdentityVaultId: '',
+  remoteKeyFile: false,
 };
 let syncBaseRevision = 0;
 /**
@@ -214,9 +267,14 @@ function resetSyncTarget() {
   syncInfo.busy = false;
   syncInfo.conflict = null;
   syncInfo.identityMismatch = false;
+  syncInfo.remoteIdentity = 0;
+  syncInfo.remoteIdentityRevision = -1;
+  syncInfo.remoteIdentityVaultId = '';
+  syncInfo.remoteKeyFile = false;
   syncInfo.joined = false;
   syncInfo.lastError = '';
   syncInfo.lastErrorCode = '';
+  syncInfo.lastErrorRaw = '';
   syncInfo.failures = 0;
   syncInfo.retryAt = 0;
 }
@@ -407,6 +465,44 @@ async function removeSessionArea(key) {
   }
 }
 
+/** True when the user chose "never lock" (-1). */
+function neverLockEnabled() {
+  return Number(settingsCache?.autoLockMinutes) === -1;
+}
+
+/**
+ * Session metadata: normally kept in chrome.storage.session (cleared on browser
+ * restart). With "never lock" enabled, a copy lives in chrome.storage.local so
+ * the unlocked vault survives browser and computer restarts.
+ */
+async function readSessionMeta() {
+  const meta = await readSessionArea(STORAGE.session, null);
+  if (meta?.keyJwk) return meta;
+  if (!neverLockEnabled()) return null;
+  try {
+    const persisted = await readLocal(STORAGE.persistentSession, null);
+    return persisted?.keyJwk ? persisted : null;
+  } catch {
+    return null;
+  }
+}
+
+async function persistNeverLockCopy(payload) {
+  try {
+    await writeLocal(STORAGE.persistentSession, payload);
+  } catch (error) {
+    console.error('[SubVault] never-lock session write failed:', error?.message || error);
+  }
+}
+
+async function clearNeverLockCopy() {
+  try {
+    await removeLocal(STORAGE.persistentSession);
+  } catch {
+    /* ignore */
+  }
+}
+
 function normalizeSiteExceptions(input) {
   const output = {};
   if (!input || typeof input !== 'object') return output;
@@ -435,6 +531,8 @@ function sitePolicyFor(host) {
 function normalizeGeneratorOptions(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   const length = Number(source.length);
+  const words = Number(source.words);
+  const separators = ['-', '.', '_', ' ', '+', ':'];
   return {
     length: Number.isFinite(length) ? Math.min(64, Math.max(4, Math.round(length))) : 20,
     lower: source.lower === undefined ? true : Boolean(source.lower),
@@ -443,6 +541,123 @@ function normalizeGeneratorOptions(raw) {
     symbols: source.symbols === undefined ? true : Boolean(source.symbols),
     pin: Boolean(source.pin),
     readable: source.readable === undefined ? true : Boolean(source.readable),
+    mode: source.mode === 'passphrase' ? 'passphrase' : 'password',
+    words: Number.isFinite(words) ? Math.min(12, Math.max(3, Math.round(words))) : 5,
+    separator: separators.includes(source.separator) ? source.separator : '-',
+    capitalize: source.capitalize === undefined ? true : Boolean(source.capitalize),
+    includeNumber: source.includeNumber === undefined ? true : Boolean(source.includeNumber),
+  };
+}
+
+/** Per-site generator overrides: { host: partialGeneratorOptions }. */
+function normalizeGeneratorSiteRules(raw) {
+  const output = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return output;
+  for (const [rawHost, rule] of Object.entries(raw).slice(0, 500)) {
+    const host = normalizeHost(rawHost);
+    if (!isValidHost(host) || !rule || typeof rule !== 'object') continue;
+    output[host] = normalizeGeneratorOptions(rule);
+  }
+  return output;
+}
+
+/** Saved searches / smart views shown as chips above the vault list. */
+function normalizeSavedViews(raw) {
+  if (!Array.isArray(raw)) return [];
+  const views = [];
+  const seen = new Set();
+  for (const item of raw.slice(0, 50)) {
+    if (!item || typeof item !== 'object') continue;
+    const name = clampText(item.name, 40).trim();
+    const query = clampText(item.query, 300).trim();
+    if (!name || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    views.push({
+      id: clampText(item.id || randomId(), 64),
+      name,
+      query,
+      filter: clampText(item.filter || 'all', 30),
+      host: clampText(item.host || '', 300),
+      tag: clampText(item.tag || '', 100),
+      sort: clampText(item.sort || 'host', 30),
+    });
+    if (views.length >= 30) break;
+  }
+  return views;
+}
+
+/* ------------------------------------------------------------------ */
+/* Local activity log (no secrets are ever written here)               */
+/* ------------------------------------------------------------------ */
+
+const ACTIVITY_LIMIT = 300;
+let activityChain = Promise.resolve();
+
+function recordActivity(action, detail = '') {
+  const item = {
+    at: Date.now(),
+    action: clampText(action, 40),
+    detail: clampText(detail, 200),
+  };
+  activityChain = activityChain
+    .then(async () => {
+      try {
+        const list = await readLocal(STORAGE.activityLog, []);
+        const next = [item, ...(Array.isArray(list) ? list : [])].slice(0, ACTIVITY_LIMIT);
+        await writeLocal(STORAGE.activityLog, next);
+      } catch {
+        /* the log is best-effort and never blocks vault operations */
+      }
+    })
+    .catch(() => {});
+  return activityChain;
+}
+
+/* ------------------------------------------------------------------ */
+/* Offline breach dictionary (local only, never uploaded or fetched)   */
+/* ------------------------------------------------------------------ */
+
+const BREACH_DICT_KEY = 'breachDictionary';
+let breachDictCache = null;
+
+function emptyBreachDict() {
+  return { set: new Set(), count: 0, importedAt: 0, name: '', plaintextCount: 0 };
+}
+
+async function loadBreachDictionary() {
+  if (breachDictCache) return breachDictCache;
+  try {
+    const stored = await readLocal(BREACH_DICT_KEY, null);
+    if (!stored || typeof stored.hashes !== 'string' || !stored.hashes) {
+      breachDictCache = emptyBreachDict();
+      return breachDictCache;
+    }
+    const set = new Set(stored.hashes.split('\n').filter(Boolean));
+    breachDictCache = {
+      set,
+      count: Number(stored.count) || set.size,
+      importedAt: Number(stored.importedAt) || 0,
+      name: String(stored.name || ''),
+      plaintextCount: Number(stored.plaintextCount) || 0,
+    };
+  } catch {
+    breachDictCache = emptyBreachDict();
+  }
+  return breachDictCache;
+}
+
+async function isPasswordBreached(dict, password) {
+  if (!dict || !dict.set.size || !password) return false;
+  const digest = (await sha1Hex(String(password))).toUpperCase();
+  return dict.set.has(digest);
+}
+
+function breachDictStatus(dict) {
+  return {
+    count: dict.count,
+    importedAt: dict.importedAt,
+    name: dict.name,
+    plaintextCount: dict.plaintextCount,
   };
 }
 
@@ -495,12 +710,6 @@ function normalizePasswordMaxAge(value) {
   return Number.isFinite(days) && days >= 0 && days <= 3650 ? Math.round(days) : 365;
 }
 
-/** 0 keeps trashed entries forever. */
-function normalizeTrashRetention(value) {
-  const days = Number(value);
-  return Number.isFinite(days) && days >= 0 && days <= 365 ? Math.round(days) : 30;
-}
-
 function normalizeOtpToastSeconds(value) {
   const seconds = Number(value);
   return Number.isFinite(seconds) && seconds >= 1 && seconds <= 60 ? Math.round(seconds) : 5;
@@ -515,7 +724,10 @@ async function getSettings() {
     ...(stored || {}),
     isolatedDomains: normalizeDomainList(stored?.isolatedDomains),
     siteExceptions: normalizeSiteExceptions(stored?.siteExceptions),
+    notify: normalizeNotify(stored?.notify),
     generatorOptions: normalizeGeneratorOptions(stored?.generatorOptions),
+    generatorSiteRules: normalizeGeneratorSiteRules(stored?.generatorSiteRules),
+    savedViews: normalizeSavedViews(stored?.savedViews),
     otpToastSeconds: normalizeOtpToastSeconds(stored?.otpToastSeconds),
     syncTrigger: normalizeSyncTrigger(stored?.syncTrigger),
     syncIntervalMinutes: normalizeSyncInterval(stored?.syncIntervalMinutes),
@@ -526,6 +738,14 @@ async function getSettings() {
     webdavAutoBackupHours: normalizeAutoBackupHours(stored?.webdavAutoBackupHours),
     webdavKeepCopies: normalizeKeepCopies(stored?.webdavKeepCopies),
     webdavArchiveDays: normalizeArchiveDays(stored?.webdavArchiveDays),
+    localdirAutoBackup: Boolean(stored?.localdirAutoBackup),
+    localdirAutoBackupHours: normalizeAutoBackupHours(stored?.localdirAutoBackupHours),
+    localdirKeepCopies: normalizeKeepCopies(stored?.localdirKeepCopies),
+    localdirArchiveDays: normalizeArchiveDays(stored?.localdirArchiveDays),
+    s3AutoBackup: Boolean(stored?.s3AutoBackup),
+    s3AutoBackupHours: normalizeAutoBackupHours(stored?.s3AutoBackupHours),
+    s3KeepCopies: normalizeKeepCopies(stored?.s3KeepCopies),
+    s3ArchiveDays: normalizeArchiveDays(stored?.s3ArchiveDays),
     syncTransport: 'host',
     uiLanguage: normalizeUiLanguage(stored?.uiLanguage),
   };
@@ -545,6 +765,10 @@ async function saveSettings(patch) {
     next.syncTrigger = normalizeSyncTrigger(next.syncTrigger);
   }
   next.otpToastSeconds = normalizeOtpToastSeconds(next.otpToastSeconds);
+  next.notify = normalizeNotify(next.notify);
+  next.generatorOptions = normalizeGeneratorOptions(next.generatorOptions);
+  next.generatorSiteRules = normalizeGeneratorSiteRules(next.generatorSiteRules);
+  next.savedViews = normalizeSavedViews(next.savedViews);
   next.syncIntervalMinutes = normalizeSyncInterval(next.syncIntervalMinutes);
   next.syncScheduleTime = normalizeSyncTime(next.syncScheduleTime);
   next.passwordMaxAgeDays = normalizePasswordMaxAge(next.passwordMaxAgeDays);
@@ -553,6 +777,12 @@ async function saveSettings(patch) {
   next.webdavAutoBackupHours = normalizeAutoBackupHours(next.webdavAutoBackupHours);
   next.webdavKeepCopies = normalizeKeepCopies(next.webdavKeepCopies);
   next.webdavArchiveDays = normalizeArchiveDays(next.webdavArchiveDays);
+  for (const prefix of ['localdir', 's3']) {
+    next[`${prefix}AutoBackup`] = Boolean(next[`${prefix}AutoBackup`]);
+    next[`${prefix}AutoBackupHours`] = normalizeAutoBackupHours(next[`${prefix}AutoBackupHours`]);
+    next[`${prefix}KeepCopies`] = normalizeKeepCopies(next[`${prefix}KeepCopies`]);
+    next[`${prefix}ArchiveDays`] = normalizeArchiveDays(next[`${prefix}ArchiveDays`]);
+  }
   next.syncTransport = 'host';
   next.uiLanguage = normalizeUiLanguage(next.uiLanguage);
   settingsCache = next;
@@ -802,30 +1032,49 @@ function scheduleAutoLock() {
   }
 }
 
-async function persistSession() {
-  if (!session) return;
+function persistSession() {
+  if (!session) return Promise.resolve();
   lastSessionPersist = Date.now();
-  await writeSessionArea(STORAGE.session, {
+  const payload = {
     keyJwk: session.keyJwk,
     lastActivity: session.lastActivity,
     vaultId: session.vaultId || activeVaultId,
-  });
+  };
+  const neverLock = neverLockEnabled();
+  // Write / remove the persistent copy only on transitions (unlock with -1,
+  // switch to -1, or switch away from -1), not on every activity tick.
+  const writeCopy = neverLock && !session.neverLockPersisted;
+  const clearCopy = !neverLock && Boolean(session.neverLockPersisted);
+  if (writeCopy) session.neverLockPersisted = true;
+  if (clearCopy) session.neverLockPersisted = false;
+  // Serialize writes so a lock (remove) can never be overtaken by an older set().
+  sessionPersistChain = sessionPersistChain
+    .then(() => writeSessionArea(STORAGE.session, payload))
+    .then(async () => {
+      if (writeCopy) await persistNeverLockCopy(payload);
+      else if (clearCopy) await clearNeverLockCopy();
+    });
+  return sessionPersistChain;
 }
 
 function touchSession() {
   if (!session) return;
   session.lastActivity = Date.now();
   scheduleAutoLock();
-  if (Date.now() - lastSessionPersist > 15_000) void persistSession();
+  // Persist every activity tick: the service worker can be suspended at any
+  // time, and a stale lastActivity would lock the vault early after a restart.
+  void persistSession();
 }
 
 async function loadSession() {
   if (session) return true;
+  if (lockInProgress > 0) return false;
   if (loadingPromise) return loadingPromise;
+  const generation = sessionGeneration;
   loadingPromise = (async () => {
     await getSettings();
     await ensureVaultIndex();
-    const meta = await readSessionArea(STORAGE.session, null);
+    const meta = await readSessionMeta();
     if (!meta?.keyJwk) return false;
     if ((meta.vaultId || DEFAULT_VAULT_ID) !== activeVaultId) {
       await removeSessionArea(STORAGE.session);
@@ -847,6 +1096,7 @@ async function loadSession() {
         ? await decryptPayload(key, blob.box)
         : await decryptJSON(key, blob.box, AAD);
       if (!data || !Array.isArray(data.entries)) throw new Error('invalid vault');
+      if (generation !== sessionGeneration || lockInProgress > 0) return false;
       if (!Array.isArray(data.profiles)) data.profiles = [];
       if (!Array.isArray(data.trash)) data.trash = [];
       session = {
@@ -858,7 +1108,11 @@ async function loadSession() {
         vaultId: activeVaultId,
         keyFile: Boolean(blob.keyFile),
         lastActivity: Number(meta.lastActivity) || Date.now(),
+        neverLockPersisted: false,
       };
+      // Re-seed chrome.storage.session after a browser restart (and refresh the
+      // persistent copy if "never lock" is active).
+      void persistSession();
       scheduleAutoLock();
       await ensureEntryTimes();
       if (pruneTrash(data, settingsCache?.trashRetentionDays)) {
@@ -901,23 +1155,31 @@ async function requireUnlocked() {
 }
 
 async function lockVault({ broadcast = true } = {}) {
-  const wasUnlocked = Boolean(session);
   clearAutoLockSchedule();
-  session = null;
-  lastSessionPersist = 0;
-  await removeSessionArea(STORAGE.session);
-  await refreshBadge();
-  if (wasUnlocked && broadcast) {
-    try {
-      const tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
-      await Promise.allSettled(
-        tabs.map((tab) =>
-          chrome.tabs.sendMessage(tab.id, { type: 'SV_LOCKED' }).catch(() => {}),
-        ),
-      );
-    } catch {
-      /* tabs may be unavailable */
+  sessionGeneration += 1;
+  lockInProgress += 1;
+  try {
+    if (session) void recordActivity('lock', '');
+    session = null;
+    lastSessionPersist = 0;
+    await sessionPersistChain;
+    await clearNeverLockCopy();
+    await removeSessionArea(STORAGE.session);
+    await refreshBadge();
+    if (broadcast) {
+      try {
+        const tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
+        await Promise.allSettled(
+          tabs.map((tab) =>
+            chrome.tabs.sendMessage(tab.id, { type: 'SV_LOCKED' }).catch(() => {}),
+          ),
+        );
+      } catch {
+        /* tabs may be unavailable */
+      }
     }
+  } finally {
+    lockInProgress -= 1;
   }
 }
 
@@ -1025,6 +1287,91 @@ function sanitizeWebdavConfig(raw, previous = null) {
   return { url, username, password };
 }
 
+function localdirConfig() {
+  const config = session?.data?.localdir;
+  if (!config?.dir) throw new Error('尚未配置本地备份目录');
+  return { dir: String(config.dir) };
+}
+
+function sanitizeLocaldirConfig(raw) {
+  if (!raw || typeof raw !== 'object') throw new Error('本地目录配置格式无效');
+  const dir = String(raw.dir ?? '').trim();
+  if (!dir) throw new Error('请填写本地备份目录的绝对路径，例如 D:\\SubVaultBackup');
+  if (dir.length > 1024) throw new Error('本地目录路径过长');
+  if (!/^[a-zA-Z]:[\\/]/.test(dir) && !dir.startsWith('\\\\') && !dir.startsWith('/')) {
+    throw new Error('本地目录必须是绝对路径，例如 D:\\SubVaultBackup');
+  }
+  return { dir };
+}
+
+function s3Config() {
+  const config = session?.data?.s3;
+  if (!config?.endpoint || !config?.bucket) throw new Error('尚未配置 S3 兼容存储');
+  return {
+    endpoint: String(config.endpoint),
+    region: String(config.region || 'us-east-1'),
+    bucket: String(config.bucket),
+    prefix: String(config.prefix || 'subvault'),
+    accessKey: String(config.accessKey || ''),
+    secretKey: String(config.secretKey || ''),
+    pathStyle: config.pathStyle !== false,
+  };
+}
+
+function sanitizeS3Config(raw, previous = null) {
+  if (!raw || typeof raw !== 'object') throw new Error('S3 配置格式无效');
+  let url;
+  try {
+    url = new URL(String(raw.endpoint ?? '').trim());
+  } catch {
+    throw new Error('S3 服务地址格式不正确');
+  }
+  const loopback = ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
+    throw new Error('S3 服务地址必须使用 HTTPS（本机测试可用 http://127.0.0.1）');
+  }
+  if (url.username || url.password) throw new Error('请不要把 Access Key 或 Secret Key 写在 S3 地址里');
+  url.hash = '';
+  url.search = '';
+  const endpoint = url.toString().replace(/\/+$/, '');
+  const region = String(raw.region ?? '').trim().slice(0, 64) || 'us-east-1';
+  const bucket = String(raw.bucket ?? '').trim();
+  if (!bucket || bucket.length > 128 || bucket.includes('/')) throw new Error('请填写有效的 S3 存储桶名称');
+  let prefix = String(raw.prefix ?? 'subvault').trim().replace(/^\/+|\/+$/g, '');
+  if (!prefix) prefix = 'subvault';
+  if (prefix.length > 512) throw new Error('S3 路径前缀过长');
+  const accessKey = String(raw.accessKey ?? '').trim().slice(0, 256);
+  let secretKey = String(raw.secretKey ?? '');
+  if (!secretKey && previous?.secretKey) secretKey = String(previous.secretKey);
+  if (secretKey.length > 1024) throw new Error('S3 Secret Key 过长');
+  if (!accessKey || !secretKey) throw new Error('请填写 S3 Access Key 与 Secret Key');
+  return { endpoint, region, bucket, prefix, accessKey, secretKey, pathStyle: raw.pathStyle !== false };
+}
+
+function backupConfigFor(provider) {
+  if (provider === 'webdav') return webdavConfig();
+  if (provider === 'localdir') return localdirConfig();
+  if (provider === 's3') return s3Config();
+  throw new Error('未知的备份方式');
+}
+
+function publicBackupConfig(provider, config) {
+  if (!config) return null;
+  if (provider === 'webdav') {
+    return { url: config.url, username: config.username || '', hasPassword: Boolean(config.password) };
+  }
+  if (provider === 'localdir') return { dir: config.dir };
+  return {
+    endpoint: config.endpoint,
+    region: config.region || 'us-east-1',
+    bucket: config.bucket,
+    prefix: config.prefix || 'subvault',
+    accessKey: config.accessKey || '',
+    hasSecretKey: Boolean(config.secretKey),
+    pathStyle: config.pathStyle !== false,
+  };
+}
+
 function syncStateInfo() {
   let state = 'idle';
   const transport = 'host';
@@ -1048,18 +1395,28 @@ function syncStatusPayload() {
   return { ...syncInfo, ...syncStateInfo() };
 }
 
+function normalizeSyncTarget(override) {
+  if (!override) return null;
+  if (override.provider) return override;
+  return { provider: 'webdav', config: override };
+}
+
 async function syncRequest(type, payload = {}, timeout = 8000, override = null) {
-  const transport = override ? 'webdav' : syncTransport();
+  const target = normalizeSyncTarget(override);
+  const transport = target ? target.provider : syncTransport();
   const vaultId = session?.vaultId || activeVaultId || DEFAULT_VAULT_ID;
   if (transport === 'host') return nativeRequest(type, { ...payload, vaultId }, timeout);
-  const config = override || webdavConfig();
+  if (!BACKUP_PROVIDERS.includes(transport)) throw new Error('未知的备份方式');
+  const config = target?.config || backupConfigFor(transport);
   const limit = Math.max(timeout, 25000);
   if (type === 'status') {
-    return nativeRequest('webdav-status', { config, etag: payload.etag ?? (syncInfo.etag || ''), vaultId }, Math.max(limit, 12000));
+    const body = { config, vaultId };
+    if (transport === 'webdav') body.etag = payload.etag ?? (syncInfo.etag || '');
+    return nativeRequest(`${transport}-status`, body, Math.max(limit, 12000));
   }
-  if (type === 'pull') return nativeRequest('webdav-pull', { config, vaultId }, limit);
+  if (type === 'pull') return nativeRequest(`${transport}-pull`, { config, vaultId }, limit);
   if (type === 'publish') {
-    return nativeRequest('webdav-push', {
+    return nativeRequest(`${transport}-push`, {
       config,
       vaultId,
       baseRevision: payload.baseRevision ?? syncBaseRevision,
@@ -1109,9 +1466,44 @@ async function markSyncSuccess(direction) {
   broadcastSync();
 }
 
+/**
+ * Chromium reports native-messaging failures with a handful of fixed strings.
+ * They mean very different things on Windows 11 (host not registered in the
+ * right hive/view, allowed_origins mismatch, manifest pointing at a missing
+ * exe, host crashing on start), so keep them apart instead of collapsing every
+ * case into "not installed" — that hint sends users down the wrong path.
+ */
 function classifySyncError(error) {
   const raw = String(error?.message || error || '同步失败');
   if (/不是同一个/.test(raw)) return { code: 'vault_identity', message: IDENTITY_MISMATCH_MESSAGE };
+  if (/Specified native messaging host not found|native messaging host not found/i.test(raw)) {
+    return {
+      code: 'host_not_found',
+      message:
+        '浏览器没有找到本机同步宿主：注册表里没有该宿主的登记（常见于只写入了 32 位或 64 位其中一种视图，或安装时写进了管理员账号）。请重新运行 native-host\\install-host.bat，然后完全退出浏览器再打开。',
+    };
+  }
+  if (/forbidden|Access to the specified native messaging host is forbidden/i.test(raw)) {
+    return {
+      code: 'host_forbidden',
+      message:
+        '宿主已注册，但拒绝为当前扩展启动：allowed_origins 里的扩展 ID 与本扩展不一致。请用 -ExtensionId domeipmeogohlofgahadfifjecafipeb 重新安装宿主。',
+    };
+  }
+  if (/Failed to start native messaging host|failed to start/i.test(raw)) {
+    return {
+      code: 'host_start_failed',
+      message:
+        '宿主已注册但无法启动：清单里的 exe 路径不存在、文件被 Smart App Control / 杀毒软件拦截，或安装目录被移动。请重新运行 native-host\\install-host.bat。',
+    };
+  }
+  if (/Native host has exited|has exited/i.test(raw)) {
+    return {
+      code: 'host_exited',
+      message:
+        '宿主启动后立即退出：通常是 .NET Framework 版本过低或数据目录不可写。请运行 install-host.bat 查看自检输出。',
+    };
+  }
   if (/connectNative|not supported|不支持本机同步|宿主已断开|not found|Access is denied|找不到/i.test(raw)) {
     return { code: 'host_unavailable', message: '未检测到本机同步宿主，请安装宿主后重启浏览器' };
   }
@@ -1122,7 +1514,7 @@ function classifySyncError(error) {
   return { code: 'unknown', message: raw };
 }
 
-function setSyncError(error) {
+function setSyncError(error, options = {}) {
   const { code, message } = classifySyncError(error);
   if (error && typeof error === 'object' && error.__syncErrorRecorded) {
     return { code, message };
@@ -1131,6 +1523,7 @@ function setSyncError(error) {
   syncInfo.busy = false;
   syncInfo.lastErrorCode = code;
   syncInfo.lastError = message;
+  syncInfo.lastErrorRaw = String(error?.message || error || '');
   syncInfo.identityMismatch = code === 'vault_identity';
   syncInfo.failures = Math.min(10, (Number(syncInfo.failures) || 0) + 1);
   // A vault-identity mismatch never resolves on its own, so stop retrying in a
@@ -1140,22 +1533,51 @@ function setSyncError(error) {
     : Math.min(30 * 60 * 1000, 15_000 * 2 ** (syncInfo.failures - 1));
   syncInfo.retryAt = Date.now() + delay;
   void persistSyncMeta();
-  broadcastSync();
+  // A "quiet" caller (the takeover probe) must not wake every open extension
+  // page: that broadcast is what turns a status read into an infinite
+  // render -> probe -> broadcast -> render loop.
+  if (options.silent !== true) broadcastSync();
   return { code, message };
 }
 
-function setSyncConflict(localUpdated, remoteUpdated, remoteRevision) {
+function setSyncConflict(localUpdated, remoteUpdated, remoteRevision, message = '') {
   syncInfo.busy = false;
   syncInfo.conflict = {
     at: Date.now(),
     localUpdated: Number(localUpdated) || 0,
     remoteUpdated: Number(remoteUpdated) || 0,
     remoteRevision: Number(remoteRevision) || 0,
+    message: String(message || ''),
   };
   syncInfo.lastErrorCode = 'conflict';
-  syncInfo.lastError = '远端已有更新，需要选择保留哪个版本';
+  syncInfo.lastError = message || '远端已有更新，需要选择保留哪个版本';
   void persistSyncMeta();
   broadcastSync();
+}
+
+/**
+ * A deliberate restore (WebDAV backup or local snapshot) replaces the vault on
+ * disk, so it no longer matches whatever the sync host still holds. Without a
+ * marker the next poll compares timestamps, sees the host as newer, and pulls
+ * the pre-restore vault back over the restored one — the restore appears to
+ * undo itself. Record it as a conflict so the user picks a side explicitly.
+ */
+async function markRestoreConflict(restoredBlob, message) {
+  try {
+    const joined = (await readLocal(STORAGE.syncJoined, false)) || syncInfo.joined;
+    if (!joined) return false;
+    const status = await refreshNativeStatus();
+    if (!status.exists) return false;
+    setSyncConflict(
+      Number(restoredBlob?.updatedAt) || 0,
+      Number(status.updatedAt) || 0,
+      Number(status.revision) || 0,
+      message,
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function connectNativeHost() {
@@ -1189,6 +1611,12 @@ function handleNativeMessage(message) {
   if (message?.type === 'change') {
     syncInfo.revision = Number(message.revision) || 0;
     syncInfo.updatedAt = Number(message.updatedAt) || 0;
+    // Another browser (or a reinstall) may have replaced the remote vault;
+    // re-probe its identity before the next push trusts it.
+    syncInfo.remoteIdentity = 0;
+    syncInfo.remoteIdentityRevision = -1;
+    syncInfo.remoteIdentityVaultId = '';
+    syncInfo.remoteKeyFile = false;
     broadcastSync();
     if ((settingsCache?.syncTrigger || 'realtime') !== 'realtime') return;
     if (!syncReady && session) {
@@ -1329,25 +1757,44 @@ async function forgetDeviceBindingsForVaults(ids) {
   }
 }
 
-async function refreshNativeStatus() {
+async function refreshNativeStatus(options = {}) {
+  const silent = options.silent === true;
   try {
     const status = await syncRequest('status', {}, 2500);
     const notModified = status.notModified === true;
     syncInfo.available = true;
+    // The host answered, so any previous *connection* error is stale. Leaving
+    // it in place keeps the options page showing "host not found" after the
+    // user already fixed the installation. Vault-identity and conflict errors
+    // are not connection problems though — they must survive a status refresh,
+    // otherwise the warning disappears while sync is still paused.
+    if (HOST_CONNECTION_CODES.has(syncInfo.lastErrorCode)) {
+      syncInfo.lastError = '';
+      syncInfo.lastErrorCode = '';
+      syncInfo.lastErrorRaw = '';
+      syncInfo.failures = 0;
+      syncInfo.retryAt = 0;
+    }
     syncInfo.exists = notModified ? true : Boolean(status.exists);
     if (!notModified) {
       syncInfo.revision = Number(status.revision) || 0;
       syncInfo.updatedAt = Number(status.updatedAt) || 0;
       syncInfo.path = status.path || '';
+      // Which folder the host actually reads, and why it fell back. A silent
+      // fallback is how "sync looks connected but the vault is elsewhere"
+      // happens, so surface it instead of hiding it.
+      syncInfo.dataDir = String(status.dataDir || '');
+      syncInfo.dataDirSource = String(status.dataDirSource || '');
+      syncInfo.dataDirFallbackReason = String(status.dataDirFallbackReason || '');
     }
     syncInfo.transport = syncTransport();
     syncInfo.configured = true;
     if (typeof status.etag === 'string' && status.etag) syncInfo.etag = status.etag;
-    broadcastSync();
+    if (!silent) broadcastSync();
     return { ...syncInfo };
   } catch (error) {
     syncInfo.available = false;
-    setSyncError(error);
+    setSyncError(error, { silent });
     throw error;
   }
 }
@@ -1420,13 +1867,17 @@ async function writeRewrappedVault({ kdf, kek }) {
   const blob = await getVaultBlob(session.vaultId || activeVaultId);
   if (!blob?.box) throw new Error('密码库不存在');
   const wrappedKey = await wrapVaultKey(kek, session.key);
+  const updatedAt = Math.max(Date.now(), Number(blob.updatedAt || 0) + 1);
   const next = {
     ...blob,
     v: VAULT_FORMAT_VERSION,
     cipher: VAULT_CIPHER,
     kdf,
     wrappedKey,
-    updatedAt: blob.updatedAt || Date.now(),
+    // A credential change (master password / key file) only rewraps the VaultKey,
+    // but it is still a new revision: stamp it and push it to the sync host so a
+    // pull can never restore the old wrapper (and the old credentials) locally.
+    updatedAt,
     keyFile: Boolean(session.keyFile),
   };
   await writeLocal(vaultStorageKey(session.vaultId || activeVaultId), next);
@@ -1438,6 +1889,7 @@ async function writeRewrappedVault({ kdf, kek }) {
   session.kek = kek;
   lastSessionPersist = 0;
   await persistSession();
+  scheduleSyncPush();
   return next;
 }
 
@@ -1455,11 +1907,14 @@ async function saveRemoteSnapshot(payload) {
   });
 }
 
-async function applyRemotePayload(payload, key, data, kdf) {
+async function applyRemotePayload(payload, key, data, kdf, credentials = null) {
   await getSettings();
   await saveRemoteSnapshot(payload);
   const format = Number(payload.vault.v) >= VAULT_FORMAT_VERSION ? VAULT_FORMAT_VERSION : 1;
-  const wrappedKey = format === VAULT_FORMAT_VERSION ? payload.vault.wrappedKey : null;
+  const wrappedKey = format === VAULT_FORMAT_VERSION
+    ? (credentials?.wrappedKey || payload.vault.wrappedKey)
+    : null;
+  const keyFile = credentials ? Boolean(credentials.keyFile) : Boolean(payload.vault.keyFile);
   await writeLocal(vaultStorageKey(activeVaultId), {
     v: format,
     cipher: payload.vault.cipher || VAULT_CIPHER,
@@ -1467,17 +1922,19 @@ async function applyRemotePayload(payload, key, data, kdf) {
     ...(wrappedKey ? { wrappedKey } : {}),
     box: payload.vault.box,
     createdAt: payload.vault.createdAt || data.createdAt || Date.now(),
-    updatedAt: payload.vault.updatedAt || data.updatedAt || Date.now(),
-    keyFile: Boolean(payload.vault.keyFile),
+    updatedAt: credentials?.updatedAt || payload.vault.updatedAt || data.updatedAt || Date.now(),
+    keyFile,
   });
   if (payload.settings && typeof payload.settings === 'object') {
-    // Sync transport/schedule is device-local; a remote vault must not flip it.
+    // Sync transport/schedule and the device lock policy are device-local;
+    // a remote vault (possibly carrying stale settings) must not flip them.
     const localSync = {
       syncTransport: settingsCache.syncTransport,
       syncTrigger: settingsCache.syncTrigger,
       syncIntervalMinutes: settingsCache.syncIntervalMinutes,
       syncScheduleTime: settingsCache.syncScheduleTime,
       uiLanguage: settingsCache.uiLanguage,
+      autoLockMinutes: settingsCache.autoLockMinutes,
       lockOnSystemLock: settingsCache.lockOnSystemLock,
       lockOnSystemIdle: settingsCache.lockOnSystemIdle,
     };
@@ -1495,13 +1952,16 @@ async function applyRemotePayload(payload, key, data, kdf) {
     wrappedKey,
     data,
     lastActivity: Date.now(),
-    keyFile: Boolean(payload.vault?.keyFile),
+    keyFile,
     vaultId: activeVaultId,
   };
   lastSessionPersist = 0;
   await persistSession();
   scheduleAutoLock();
   syncBaseRevision = Number(payload.revision) || 0;
+  syncInfo.remoteIdentity = vaultIdentity(payload.vault);
+  syncInfo.remoteIdentityVaultId = activeVaultId;
+  syncInfo.remoteKeyFile = Boolean(payload.vault?.keyFile);
   syncInfo.revision = Number(payload.revision) || 0;
   syncInfo.updatedAt = Number(payload.updatedAt) || 0;
   if (payload.path) syncInfo.path = payload.path;
@@ -1520,6 +1980,17 @@ async function applyRemotePayload(payload, key, data, kdf) {
 }
 
 const IDENTITY_MISMATCH_MESSAGE = '远端密码库与当前密码库不是同一个，已停止同步以免互相覆盖；请先导出备份，再决定保留哪一份';
+
+// Errors that only mean "the host could not be reached"; they are stale as soon
+// as a status call succeeds.
+const HOST_CONNECTION_CODES = new Set([
+  'host_not_found',
+  'host_forbidden',
+  'host_start_failed',
+  'host_exited',
+  'host_unavailable',
+  'timeout',
+]);
 
 /**
  * A first sync from a device that never synced before must not overwrite a
@@ -1546,6 +2017,7 @@ async function pullAndApplyRemote() {
   if (!session) return { exists: true, locked: true };
   const format = Number(payload.vault?.v) >= VAULT_FORMAT_VERSION ? VAULT_FORMAT_VERSION : 1;
   let data;
+  let credentials = null;
   if (format === VAULT_FORMAT_VERSION) {
     // The payload key is wrapped in the remote blob; any device that already
     // unlocked this vault holds the same VaultKey, so a password change on the
@@ -1559,22 +2031,95 @@ async function pullAndApplyRemote() {
       // our copy over it.
       throw new Error(IDENTITY_MISMATCH_MESSAGE);
     }
+    // The VaultKey is shared, but the wrapper (master password / key file) is
+    // per-device. When this device rewrapped it more recently than the remote
+    // copy was saved, keep the local wrapper; otherwise an older remote wrapper
+    // would silently restore the previous master password / key file here.
+    const localBlob = await getVaultBlob();
+    const localWrapped = localBlob?.wrappedKey?.data || '';
+    const remoteWrapped = payload.vault?.wrappedKey?.data || '';
+    const localSalt = localBlob?.kdf?.salt || '';
+    const remoteSalt = payload.vault?.kdf?.salt || '';
+    const localUpdated = Number(localBlob?.updatedAt) || 0;
+    const remoteUpdated = Number(payload.vault?.updatedAt) || 0;
+    if (
+      localBlob?.wrappedKey &&
+      (localWrapped !== remoteWrapped || localSalt !== remoteSalt) &&
+      localUpdated > remoteUpdated
+    ) {
+      credentials = {
+        kdf: localBlob.kdf,
+        wrappedKey: localBlob.wrappedKey,
+        keyFile: Boolean(localBlob.keyFile),
+        // The merged blob is at least as new as the local wrapper we kept, so
+        // the next poll does not treat the older remote timestamp as authority.
+        updatedAt: Math.max(localUpdated, remoteUpdated),
+      };
+    }
   } else {
     if (session.kdf?.salt !== payload.vault?.kdf?.salt) {
       throw new Error('同步密码库与当前主密码不匹配，请重新同步');
     }
     data = await decryptJSON(session.key, payload.vault.box, AAD);
   }
-  await applyRemotePayload(payload, session.key, data, payload.vault.kdf);
+  await applyRemotePayload(payload, session.key, data, credentials ? credentials.kdf : payload.vault.kdf, credentials);
+  if (credentials) scheduleSyncPush();
   syncInfo.etag = payload.etag || '';
   await markSyncSuccess('pull');
   return { exists: true, count: data.entries.length, revision: syncBaseRevision };
 }
 
-async function pushLocalVault() {
-  if (!session || !syncReady) return { skipped: true };
+/**
+ * True when the remote vault (if any) is the same vault as `localBlob`.
+ *
+ * This is the last line of defence against data loss: a browser that created
+ * its own vault must never publish it over the vault another browser created.
+ * The creation timestamp survives every save and every sync and is available
+ * without decrypting anything, so it identifies the vault cheaply.
+ */
+async function remoteIsSameVault(localBlob) {
+  const local = vaultIdentity(localBlob);
+  if (!local) return true;
+  const vaultId = session?.vaultId || activeVaultId || DEFAULT_VAULT_ID;
+  if (syncInfo.remoteIdentity && syncInfo.remoteIdentityVaultId === vaultId) {
+    return syncInfo.remoteIdentity === local;
+  }
+  const status = await refreshNativeStatus();
+  if (!status?.exists) return true;
+  if (await remoteVaultDiffers(localBlob)) return false;
+  syncInfo.remoteIdentity = local;
+  syncInfo.remoteIdentityVaultId = vaultId;
+  return true;
+}
+
+let syncOperationChain = Promise.resolve();
+/**
+ * Run sync work one operation at a time. Unlock reconciliation, change
+ * notifications, the periodic poll and a save-triggered push all read and
+ * write the same base revision; letting two of them publish at once made the
+ * second one hit a revision conflict against the first one's own push.
+ */
+function runSyncExclusive(task) {
+  const run = syncOperationChain.then(task, task);
+  syncOperationChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+function pushLocalVault() {
+  return runSyncExclusive(() => pushLocalVaultNow());
+}
+
+async function pushLocalVaultNow() {
+  if (!session) return { skipped: true };
+  if (!syncReady) {
+    const ok = await ensureSyncReady();
+    if (!ok) return { skipped: true };
+  }
   const blob = await getVaultBlob();
   if (!blob) return { skipped: true };
+  if (!(await remoteIsSameVault(blob))) {
+    throw new Error(IDENTITY_MISMATCH_MESSAGE);
+  }
   const result = await syncRequest('publish', {
     baseRevision: syncBaseRevision,
     vault: blob,
@@ -1595,6 +2140,8 @@ async function pushLocalVault() {
     return { conflict: true, revision: syncInfo.revision, ...syncStatusPayload() };
   }
   syncBaseRevision = Number(result.revision) || syncBaseRevision;
+  syncInfo.remoteIdentity = vaultIdentity(blob);
+  syncInfo.remoteIdentityVaultId = session?.vaultId || activeVaultId || DEFAULT_VAULT_ID;
   syncInfo.available = true;
   syncInfo.exists = true;
   syncInfo.revision = syncBaseRevision;
@@ -1644,7 +2191,11 @@ function shouldRunSyncTrigger(trigger) {
   return false;
 }
 
-async function syncPoll({ force = false } = {}) {
+function syncPoll(options = {}) {
+  return runSyncExclusive(() => syncPollNow(options));
+}
+
+async function syncPollNow({ force = false } = {}) {
   await getSettings();
   const trigger = settingsCache?.syncTrigger || 'realtime';
   if (!force) {
@@ -1673,7 +2224,7 @@ async function syncPoll({ force = false } = {}) {
     if (!status.exists) {
       syncReady = true;
       syncBaseRevision = 0;
-      const pushed = await pushLocalVault();
+      const pushed = await pushLocalVaultNow();
       syncInfo.busy = false;
       if (pushed?.conflict) return { conflict: true, ...syncStatusPayload() };
       broadcastSync();
@@ -1691,12 +2242,12 @@ async function syncPoll({ force = false } = {}) {
         syncInfo.busy = false;
         return { conflict: true, ...syncStatusPayload() };
       }
-      if (!syncBaseRevision && await remoteVaultDiffers(localBlob)) {
+      if (!(await remoteIsSameVault(localBlob))) {
         setSyncError(new Error(IDENTITY_MISMATCH_MESSAGE));
         return { skipped: true, reason: 'identity', ...syncStatusPayload() };
       }
       syncBaseRevision = hostRevision;
-      const pushed = await pushLocalVault();
+      const pushed = await pushLocalVaultNow();
       if (pushed?.conflict) {
         syncInfo.busy = false;
         return { conflict: true, ...syncStatusPayload() };
@@ -1727,12 +2278,6 @@ function scheduleSyncPush() {
     broadcastSync();
     return;
   }
-  if (!syncReady) {
-    void ensureSyncReady().then((ok) => {
-      if (ok) void pushLocalVault().catch((error) => setSyncError(error));
-    });
-    return;
-  }
   clearTimeout(syncPushTimer);
   syncPushTimer = setTimeout(() => {
     pushLocalVault().catch((error) => {
@@ -1759,7 +2304,11 @@ async function initializeSyncAfterSetup() {
   }
 }
 
-async function reconcileSyncAfterUnlock() {
+function reconcileSyncAfterUnlock() {
+  return runSyncExclusive(() => reconcileSyncAfterUnlockNow());
+}
+
+async function reconcileSyncAfterUnlockNow() {
   try {
     // A snapshot restore is a deliberate local override; do not immediately
     // pull the remote revision back over it. The next manual sync will surface
@@ -1769,13 +2318,18 @@ async function reconcileSyncAfterUnlock() {
       broadcastSync();
       return { restored: true, skipped: true };
     }
+    // Never let an automatic reconcile overwrite a pending user decision.
+    if (syncInfo.conflict) {
+      broadcastSync();
+      return { conflict: true, skipped: true, ...syncStatusPayload() };
+    }
     const status = await refreshNativeStatus();
     if (!status.exists) {
       syncReady = true;
       syncInfo.joined = true;
       await writeLocal(STORAGE.syncJoined, true);
       await persistSyncMeta();
-      if (session.data.entries.length > 0) await pushLocalVault();
+      if (session.data.entries.length > 0) await pushLocalVaultNow();
       return status;
     }
     syncBaseRevision = Number(status.revision) || 0;
@@ -1787,11 +2341,11 @@ async function reconcileSyncAfterUnlock() {
     const localUpdated = Number(localBlob?.updatedAt) || 0;
     const hostUpdated = Number(status.updatedAt) || 0;
     if (syncDirty || localUpdated > hostUpdated + 1000) {
-      if (!syncBaseRevision && await remoteVaultDiffers(localBlob)) {
+      if (!(await remoteIsSameVault(localBlob))) {
         setSyncError(new Error(IDENTITY_MISMATCH_MESSAGE));
         return { skipped: true, reason: 'identity', ...syncStatusPayload() };
       }
-      const pushed = await pushLocalVault();
+      const pushed = await pushLocalVaultNow();
       if (pushed?.conflict) {
         syncInfo.busy = false;
         return { conflict: true, ...syncStatusPayload() };
@@ -1845,17 +2399,56 @@ async function resolveSyncConflict(strategy) {
   }
 }
 
-async function syncPullWithPassword(password, keyFileBase64 = '', webdav = null) {
+async function syncPullWithPassword(password, keyFileBase64 = '', webdav = null, options = {}) {
   if (!session) throw new Error('密码库已锁定');
-  if (session.data.entries.length > 0) {
+  const replace = options.replace === true;
+  if (session.data.entries.length > 0 && !replace) {
     throw new Error('当前密码库已有数据，请先导出后清空，再同步本机已有数据');
   }
   const payload = await syncRequest('pull', {}, 25000, webdav);
   if (!payload.exists) throw new Error('远端没有可同步的数据');
   const { key, data } = await decryptVaultBlob(payload.vault, password, keyFileBase64);
+  // applyRemotePayload snapshots the current local vault before overwriting it,
+  // so a forced replacement is always undoable from 同步 → 恢复快照.
+  const previousEntries = replace ? session.data.entries.length : 0;
   await applyRemotePayload(payload, key, data, payload.vault.kdf);
   await markSyncSuccess('pull');
-  return { count: data.entries.length, revision: syncBaseRevision };
+  return {
+    count: data.entries.length,
+    revision: syncBaseRevision,
+    replaced: replace,
+    previousEntries,
+  };
+}
+
+/**
+ * Replace this browser's vault with the one published to the sync folder.
+ * Unlike syncPullWithPassword it also works while locked, which is where the
+ * user notices the mismatch: the unlock screen already knows a *different*
+ * vault exists on this machine.
+ */
+async function adoptRemoteVault(password, keyFileBase64 = '', webdav = null) {
+  const status = await refreshNativeStatus();
+  if (!status?.exists) throw new Error('本机同步目录里没有可导入的密码库');
+  const payload = await syncRequest('pull', {}, 25000, webdav);
+  if (!payload?.exists) throw new Error('本机同步目录里没有可导入的密码库');
+  const { key, data } = await decryptVaultBlob(payload.vault, password, keyFileBase64);
+  const previousEntries = session?.data?.entries?.length || 0;
+  // applyRemotePayload stores the current local vault as a snapshot first, so
+  // the replaced vault can still be restored from 同步 → 恢复快照.
+  await applyRemotePayload(payload, key, data, payload.vault.kdf);
+  if (webdav) {
+    session.data.webdav = webdav;
+    await saveVault();
+  }
+  await markSyncSuccess('pull');
+  await broadcastVaultUnlocked();
+  return {
+    count: data.entries.length,
+    revision: syncBaseRevision,
+    replaced: true,
+    previousEntries,
+  };
 }
 
 function webdavBackupFileName(now = new Date()) {
@@ -1864,17 +2457,22 @@ function webdavBackupFileName(now = new Date()) {
     + `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}.json`;
 }
 
-async function webdavBackupNow(sender) {
+function backupMetaKey(provider) {
+  return provider === 'webdav' ? STORAGE.webdavBackupMeta : `${STORAGE.webdavBackupMeta}:${provider}`;
+}
+
+async function providerBackupNow(provider, sender) {
   if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
-  return runWebdavBackup();
+  return runProviderBackup(provider);
 }
 
 /** Shared by the manual button and the auto-backup alarm (no sender check). */
-async function runWebdavBackup() {
+async function runProviderBackup(provider) {
   const s = await requireUnlocked();
-  const config = webdavConfig();
-  if (!config) throw new Error('请先配置 WebDAV 备份');
-  const status = await syncRequest('status', {}, 10000, config);
+  const label = BACKUP_LABELS[provider] || provider;
+  const config = backupConfigFor(provider);
+  const status = await syncRequest('status', {}, 10000, { provider, config });
+  if (!status?.ok) throw new Error(status?.error || `无法连接 ${label}`);
   const vault = await getVaultBlob(s.vaultId);
   const payload = {
     vault,
@@ -1891,11 +2489,11 @@ async function runWebdavBackup() {
       backupName,
     },
     30000,
-    config,
+    { provider, config },
   );
   if (!result.ok) {
-    if (result.conflict) throw new Error('WebDAV 上已有更新的备份，请先恢复或确认后重试');
-    throw new Error(result.error || 'WebDAV 备份失败');
+    if (result.conflict) throw new Error(`${label} 上已有更新的备份，请先恢复或确认后重试`);
+    throw new Error(result.error || `${label} 备份失败`);
   }
   const meta = {
     at: Date.now(),
@@ -1903,8 +2501,8 @@ async function runWebdavBackup() {
     name: String(result.name || backupName),
     error: '',
   };
-  await writeLocal(STORAGE.webdavBackupMeta, meta);
-  syncInfo.lastBackupAt = meta.at;
+  await writeLocal(backupMetaKey(provider), meta);
+  if (provider === 'webdav') syncInfo.lastBackupAt = meta.at;
   return {
     ok: true,
     revision: meta.revision,
@@ -1914,13 +2512,13 @@ async function runWebdavBackup() {
   };
 }
 
-async function webdavHistory(sender) {
+async function providerHistory(provider, sender) {
   if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
   await requireUnlocked();
-  const config = webdavConfig();
-  if (!config) throw new Error('请先配置 WebDAV 备份');
-  const result = await nativeRequest('webdav-history', { config, vaultId: activeVaultId }, 20000);
-  if (!result.ok) throw new Error(result.error || '无法读取 WebDAV 历史副本');
+  const label = BACKUP_LABELS[provider] || provider;
+  const config = backupConfigFor(provider);
+  const result = await nativeRequest(`${provider}-history`, { config, vaultId: activeVaultId }, 20000);
+  if (!result.ok) throw new Error(result.error || `无法读取 ${label} 历史副本`);
   return {
     ok: true,
     archives: Array.isArray(result.archives) ? result.archives : [],
@@ -1928,24 +2526,24 @@ async function webdavHistory(sender) {
   };
 }
 
-async function webdavPruneNow(sender, options = {}) {
+async function providerPruneNow(provider, sender, options = {}) {
   if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
-  return runWebdavPrune(options);
+  return runProviderPrune(provider, options);
 }
 
 /** Shared by the manual button and auto-retention (no sender check). */
-async function runWebdavPrune(options = {}) {
+async function runProviderPrune(provider, options = {}) {
   await requireUnlocked();
-  const config = webdavConfig();
-  if (!config) throw new Error('请先配置 WebDAV 备份');
+  const label = BACKUP_LABELS[provider] || provider;
+  const config = backupConfigFor(provider);
   const keep = Math.max(0, Math.min(200, Math.floor(Number(options.keep) || 0)));
   const olderThanDays = Math.max(0, Math.min(3650, Math.floor(Number(options.olderThanDays) || 0)));
   const result = await nativeRequest(
-    'webdav-prune',
+    `${provider}-prune`,
     { config, vaultId: activeVaultId, keep, olderThanDays },
     30000,
   );
-  if (!result.ok) throw new Error(result.error || '清理 WebDAV 历史副本失败');
+  if (!result.ok) throw new Error(result.error || `清理 ${label} 历史副本失败`);
   return {
     ok: true,
     deleted: Array.isArray(result.deleted) ? result.deleted : [],
@@ -1956,23 +2554,29 @@ async function runWebdavPrune(options = {}) {
 }
 
 /** Auto backup + retention; both are opt-in and never run while locked. */
-async function webdavAutoBackupTick({ force = false } = {}) {
+async function providerAutoBackupTick(provider, { force = false } = {}) {
   await getSettings();
   const settings = settingsCache || {};
-  if (!settings.webdavAutoBackup) return { skipped: 'disabled' };
+  if (!settings[`${provider}AutoBackup`]) return { skipped: 'disabled' };
   if (!session) return { skipped: 'locked' };
-  const config = webdavConfig();
+  let config = null;
+  try {
+    config = backupConfigFor(provider);
+  } catch {
+    config = null;
+  }
   if (!config) return { skipped: 'unconfigured' };
-  const hours = normalizeAutoBackupHours(settings.webdavAutoBackupHours);
+  const hours = normalizeAutoBackupHours(settings[`${provider}AutoBackupHours`]);
   const gap = hours * 3600_000;
-  const last = Number(syncInfo.lastBackupAt) || 0;
+  const meta = await readLocal(backupMetaKey(provider), null);
+  const last = Number(meta?.at) || 0;
   if (!force && last && Date.now() - last < gap) return { skipped: 'not-due' };
-  const result = await runWebdavBackup();
+  const result = await runProviderBackup(provider);
   let pruned = null;
   try {
-    pruned = await runWebdavPrune({
-      keep: normalizeKeepCopies(settings.webdavKeepCopies),
-      olderThanDays: normalizeArchiveDays(settings.webdavArchiveDays),
+    pruned = await runProviderPrune(provider, {
+      keep: normalizeKeepCopies(settings[`${provider}KeepCopies`]),
+      olderThanDays: normalizeArchiveDays(settings[`${provider}ArchiveDays`]),
     });
   } catch (error) {
     pruned = { error: error?.message || '清理历史副本失败' };
@@ -1981,15 +2585,16 @@ async function webdavAutoBackupTick({ force = false } = {}) {
 }
 
 /** Keep one periodic alarm in sync with the configured interval. */
-async function scheduleWebdavAutoBackup() {
+async function scheduleProviderAutoBackup(provider) {
   const settings = await getSettings();
+  const alarmName = BACKUP_ALARM_NAMES[provider];
   try {
-    if (!settings.webdavAutoBackup) {
-      await chrome.alarms.clear(WEBDAV_BACKUP_ALARM);
+    if (!settings[`${provider}AutoBackup`]) {
+      await chrome.alarms.clear(alarmName);
       return { scheduled: false };
     }
-    const hours = normalizeAutoBackupHours(settings.webdavAutoBackupHours);
-    await chrome.alarms.create(WEBDAV_BACKUP_ALARM, {
+    const hours = normalizeAutoBackupHours(settings[`${provider}AutoBackupHours`]);
+    await chrome.alarms.create(alarmName, {
       delayInMinutes: hours * 60,
       periodInMinutes: hours * 60,
     });
@@ -1999,42 +2604,92 @@ async function scheduleWebdavAutoBackup() {
   }
 }
 
-async function webdavRestoreBackup(password, keyFileBase64, sender) {
+async function providerRestoreBackup(provider, password, keyFileBase64, sender) {
   if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
   if (!password) throw new Error('请输入该密码库的主密码');
-  const config = webdavConfig();
-  if (!config) throw new Error('请先配置 WebDAV 备份');
-  const pulled = await syncRequest('pull', {}, 30000, config);
-  if (!pulled.ok) throw new Error(pulled.error || '无法从 WebDAV 下载备份');
-  if (!pulled.vault) throw new Error('WebDAV 上没有可恢复的密码库备份');
+  const label = BACKUP_LABELS[provider] || provider;
+  const config = backupConfigFor(provider);
+  const pulled = await syncRequest('pull', {}, 30000, { provider, config });
+  if (!pulled.ok) throw new Error(pulled.error || `无法从 ${label} 下载备份`);
+  if (!pulled.vault) throw new Error(`${label} 上没有可恢复的密码库备份`);
   const { data } = await decryptVaultBlob(pulled.vault, password, keyFileBase64);
   return enqueue(async () => {
     const s = await requireUnlocked();
-    await writeLocal(vaultStorageKey(s.vaultId), pulled.vault);
-    await lockVault({ broadcast: true });
-    return { ok: true, restored: true, locked: true, entries: data.entries.length };
+    // Run the replace+lock as one sync operation: a poll or pull that was
+    // already in flight must finish first, and nothing may re-apply the old
+    // remote vault after the restore has written the backup over it.
+    return runSyncExclusive(async () => {
+      await writeLocal(vaultStorageKey(s.vaultId), pulled.vault);
+      const conflict = await markRestoreConflict(
+        pulled.vault,
+        '已用备份恢复密码库，但同步宿主上还有另一份；请选择保留哪个版本',
+      );
+      await lockVault({ broadcast: true });
+      return { ok: true, restored: true, locked: true, conflict, entries: data.entries.length };
+    });
   });
 }
 
-async function webdavBackupStatus() {
-  const meta = await readLocal(STORAGE.webdavBackupMeta, null);
-  const config = session?.data?.webdav || null;
+async function providerBackupStatus(provider) {
+  const meta = await readLocal(backupMetaKey(provider), null);
+  const config = session?.data?.[provider] || null;
   const settings = await getSettings();
+  const configured = provider === 'webdav'
+    ? Boolean(config?.url)
+    : provider === 'localdir'
+      ? Boolean(config?.dir)
+      : Boolean(config?.endpoint && config?.bucket);
   return {
-    configured: Boolean(config?.url),
+    configured,
     lastBackupAt: Number(meta?.at) || 0,
     lastRevision: Number(meta?.revision) || 0,
     lastName: meta?.name || '',
     lastError: meta?.error || '',
-    autoBackup: Boolean(settings.webdavAutoBackup),
-    autoBackupHours: settings.webdavAutoBackupHours,
-    keepCopies: settings.webdavKeepCopies,
-    archiveDays: settings.webdavArchiveDays,
+    autoBackup: Boolean(settings[`${provider}AutoBackup`]),
+    autoBackupHours: settings[`${provider}AutoBackupHours`],
+    keepCopies: settings[`${provider}KeepCopies`],
+    archiveDays: settings[`${provider}ArchiveDays`],
     nextAutoBackupAt:
-      settings.webdavAutoBackup && Number(meta?.at)
-        ? Number(meta.at) + settings.webdavAutoBackupHours * 3600_000
+      settings[`${provider}AutoBackup`] && Number(meta?.at)
+        ? Number(meta.at) + settings[`${provider}AutoBackupHours`] * 3600_000
         : 0,
   };
+}
+
+async function webdavBackupNow(sender) {
+  return providerBackupNow('webdav', sender);
+}
+
+async function runWebdavBackup() {
+  return runProviderBackup('webdav');
+}
+
+async function webdavHistory(sender) {
+  return providerHistory('webdav', sender);
+}
+
+async function webdavPruneNow(sender, options = {}) {
+  return providerPruneNow('webdav', sender, options);
+}
+
+async function runWebdavPrune(options = {}) {
+  return runProviderPrune('webdav', options);
+}
+
+async function webdavAutoBackupTick(options = {}) {
+  return providerAutoBackupTick('webdav', options);
+}
+
+async function scheduleWebdavAutoBackup() {
+  return scheduleProviderAutoBackup('webdav');
+}
+
+async function webdavRestoreBackup(password, keyFileBase64, sender) {
+  return providerRestoreBackup('webdav', password, keyFileBase64, sender);
+}
+
+async function webdavBackupStatus() {
+  return providerBackupStatus('webdav');
 }
 
 
@@ -2077,41 +2732,57 @@ function publicPending(item) {
   };
 }
 
+const badgeTextCache = new Map();
+
+function badgeTextForTab(tab, travel) {
+  if (!tab?.id) return '';
+  const parsed = parseHttpUrl(tab.url || '');
+  if (!session) return parsed ? '锁' : '';
+  if (!parsed) return '';
+  const host = normalizeHost(parsed.hostname);
+  const port = normalizePort(parsed.port);
+  const count = session.data.entries.filter(
+    (entry) => entryMatches(entry, host, port) && !travelHides(entry, travel),
+  ).length;
+  return count > 0 ? String(Math.min(count, 99)) : '';
+}
+
+async function applyBadgeForTab(tab, travel) {
+  if (!tab?.id) return;
+  const text = badgeTextForTab(tab, travel);
+  if (badgeTextCache.get(tab.id) === text) return;
+  badgeTextCache.set(tab.id, text);
+  try {
+    await chrome.action.setBadgeText({ tabId: tab.id, text });
+  } catch {
+    /* the tab may have been closed in the meantime */
+  }
+}
+
+async function refreshBadgeForTab(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab?.id) return;
+    const travel = session ? await getTravel() : null;
+    await applyBadgeForTab(tab, travel);
+  } catch {
+    badgeTextCache.delete(tabId);
+  }
+}
+
 async function refreshBadge() {
   try {
     await chrome.action.setBadgeText({ text: '' });
+    await chrome.action.setBadgeBackgroundColor({
+      color: session ? '#4f46e5' : '#6b7280',
+    });
     const tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
-    if (!session) {
-      await chrome.action.setBadgeBackgroundColor({ color: '#6b7280' });
-      await Promise.allSettled(
-        tabs.map((tab) =>
-          tab.id
-            ? chrome.action.setBadgeText({ tabId: tab.id, text: '锁' })
-            : Promise.resolve(),
-        ),
-      );
-      return;
+    const travel = session ? await getTravel() : null;
+    const liveIds = new Set(tabs.map((tab) => tab.id).filter(Boolean));
+    for (const id of badgeTextCache.keys()) {
+      if (!liveIds.has(id)) badgeTextCache.delete(id);
     }
-    await chrome.action.setBadgeBackgroundColor({ color: '#4f46e5' });
-    const travel = await getTravel();
-    await Promise.allSettled(
-      tabs.map((tab) => {
-        if (!tab.id) return Promise.resolve();
-        const parsed = parseHttpUrl(tab.url || '');
-        if (!parsed) {
-          return chrome.action.setBadgeText({ tabId: tab.id, text: '' });
-        }
-        const host = normalizeHost(parsed.hostname);
-        const port = normalizePort(parsed.port);
-        const count = session.data.entries.filter(
-          (entry) => entryMatches(entry, host, port) && !travelHides(entry, travel),
-        ).length;
-        return chrome.action.setBadgeText({
-          tabId: tab.id,
-          text: count > 0 ? String(Math.min(count, 99)) : '',
-        });
-      }),
-    );
+    await Promise.allSettled(tabs.map((tab) => applyBadgeForTab(tab, travel)));
   } catch {
     /* action API may be unavailable during shutdown */
   }
@@ -2120,154 +2791,6 @@ async function refreshBadge() {
 /* ------------------------------------------------------------------ */
 /* Entry helpers                                                       */
 /* ------------------------------------------------------------------ */
-
-function clampText(value, max) {
-  return String(value ?? '').slice(0, max);
-}
-
-function normalizeTags(value) {
-  const list = Array.isArray(value)
-    ? value
-    : String(value ?? '').split(/[,，]/);
-  return [...new Set(
-    list
-      .map((item) => String(item || '').trim().slice(0, 32))
-      .filter(Boolean),
-  )].slice(0, 12);
-}
-
-function normalizeFillSequence(input) {
-  if (!Array.isArray(input)) return [];
-  const steps = [];
-  for (const raw of input.slice(0, 20)) {
-    const type = String(raw?.type || '').toLowerCase();
-    if (type === 'wait') {
-      steps.push({ type, ms: Math.min(10000, Math.max(0, Number(raw.ms) || 300)) });
-    } else if (type === 'click') {
-      const selector = clampText(raw.selector, 200).trim();
-      if (selector) steps.push({ type, selector });
-    } else if (['username', 'password', 'totp', 'tab', 'enter'].includes(type)) {
-      steps.push({ type });
-    }
-  }
-  return steps;
-}
-
-function normalizePasskey(input) {
-  if (!input || typeof input !== 'object') return null;
-  const credentialId = clampText(input.credentialId, 1024).trim();
-  const rpId = normalizeHost(input.rpId || '');
-  const username = clampText(input.username, LIMITS.username).trim();
-  const note = clampText(input.note, 500).trim();
-  if (!credentialId && !rpId && !username && !note) return null;
-  return { credentialId, rpId, username, note };
-}
-
-function normalizeEntryInput(input, hostOverride = '') {
-  const rawHostInput = String(input.host || hostOverride || '').trim();
-  const parsedHost = parseHttpUrl(rawHostInput);
-  const host = normalizeHost(parsedHost?.hostname || rawHostInput);
-  if (!isValidHost(host)) throw new Error('网站域名无效');
-
-  const password = String(input.password ?? '');
-  const passkey = normalizePasskey(input.passkey);
-  if (!password && !passkey) throw new Error('密码不能为空');
-  if (password.length > LIMITS.password) throw new Error('密码过长');
-
-  const rawTotp = String(input.totpSecret ?? '').trim();
-  let totpSecret = '';
-  let totpDigits = 6;
-  let totpPeriod = 30;
-  let totpAlgorithm = 'SHA1';
-  let totpType = 'totp';
-  let totpCounter = 0;
-  if (rawTotp) {
-    const parsedOtp = parseOtpAuthUri(rawTotp);
-    const candidate = parsedOtp?.secret || rawTotp;
-    if (!isValidTotpSecret(candidate)) throw new Error('TOTP secret must be valid Base32');
-    totpSecret = normalizeTotpSecret(candidate);
-    if (totpSecret.length > LIMITS.totp) throw new Error('TOTP secret is too long');
-    if (parsedOtp) {
-      totpType = OTP_TYPES.includes(parsedOtp.type) ? parsedOtp.type : 'totp';
-      totpDigits = parsedOtp.digits;
-      totpPeriod = parsedOtp.period;
-      totpAlgorithm = parsedOtp.algorithm;
-      totpCounter = parsedOtp.counter || 0;
-    } else {
-      const requestedType = String(input.totpType || '').toLowerCase();
-      totpType = OTP_TYPES.includes(requestedType) ? requestedType : 'totp';
-      totpDigits = totpType === 'steam' ? 5 : Number(input.totpDigits) === 8 ? 8 : 6;
-      totpPeriod = Math.min(300, Math.max(10, Number(input.totpPeriod) || 30));
-      totpAlgorithm = ['SHA1', 'SHA256', 'SHA512'].includes(
-        String(input.totpAlgorithm || '').toUpperCase(),
-      )
-        ? String(input.totpAlgorithm).toUpperCase()
-        : 'SHA1';
-      totpCounter = Math.max(0, Math.floor(Number(input.totpCounter) || 0));
-    }
-  }
-
-  const parsedUrl = parseHttpUrl(input.url || '') || parsedHost;
-  const port = normalizePort(input.port || parsedUrl?.port || parsedHost?.port || '');
-  const url = parsedUrl ? parsedUrl.href.slice(0, LIMITS.url) : `https://${host}/`;
-
-  return {
-    title: clampText(input.title, LIMITS.title).trim() || host,
-    host,
-    port,
-    username: clampText(input.username, LIMITS.username).trim(),
-    aliasEmail: clampText(input.aliasEmail, LIMITS.username).trim(),
-    aliasProvider: clampText(input.aliasProvider, 80).trim(),
-    password,
-    notes: clampText(input.notes, LIMITS.notes),
-    url,
-    totpSecret,
-    totpDigits,
-    totpPeriod,
-    totpAlgorithm,
-    totpType,
-    totpCounter,
-    favorite: Boolean(input.favorite),
-    tags: normalizeTags(input.tags),
-    folder: clampText(input.folder, 80).trim(),
-    fillSequence: normalizeFillSequence(input.fillSequence),
-    passkey,
-  };
-}
-
-function safeEntry(entry) {
-  return {
-    id: entry.id,
-    title: entry.title,
-    host: entry.host,
-    port: entry.port || '',
-    username: entry.username || '',
-    aliasEmail: entry.aliasEmail || '',
-    aliasProvider: entry.aliasProvider || '',
-    url: entry.url || '',
-    createdAt: entry.createdAt || 0,
-    updatedAt: entry.updatedAt || 0,
-    passwordChangedAt: entryTime(entry),
-    lastUsedAt: entry.lastUsedAt || 0,
-    source: entry.source || '',
-    hasPassword: Boolean(entry.password),
-    hasTotp: Boolean(entry.totpSecret),
-    hasPasskey: Boolean(entry.passkey?.credentialId || entry.passkey?.rpId),
-    favorite: Boolean(entry.favorite),
-    tags: Array.isArray(entry.tags) ? entry.tags : [],
-    folder: entry.folder || '',
-    historyCount: Array.isArray(entry.history) ? entry.history.length : 0,
-  };
-}
-
-function sortEntries(entries) {
-  return [...entries].sort((a, b) => {
-    if (a.host !== b.host) return a.host.localeCompare(b.host);
-    const userCompare = (a.username || '').localeCompare(b.username || '');
-    if (userCompare !== 0) return userCompare;
-    return (b.updatedAt || 0) - (a.updatedAt || 0);
-  });
-}
 
 function matchOptions(port = '') {
   return {
@@ -2297,59 +2820,6 @@ function findEntry(id) {
   return session.data.entries.find((entry) => entry.id === id) || null;
 }
 
-const TRASH_LIMIT = 100;
-
-function moveEntriesToTrash(data, entries) {
-  if (!Array.isArray(data.trash)) data.trash = [];
-  const removed = new Set(entries.map((entry) => entry.id));
-  data.entries = data.entries.filter((entry) => !removed.has(entry.id));
-  const deletedAt = Date.now();
-  const items = entries.map((entry) => ({
-    id: randomId(),
-    entry,
-    deletedAt,
-  }));
-  data.trash = [...items, ...data.trash].slice(0, TRASH_LIMIT);
-  return items.map((item) => item.id);
-}
-
-/**
- * Drop trashed entries older than the configured retention window. Returns the
- * number of removed items so callers can persist only when something changed.
- */
-function pruneTrash(data, retentionDays) {
-  if (!Array.isArray(data?.trash) || !data.trash.length) return 0;
-  const days = normalizeTrashRetention(retentionDays);
-  if (days <= 0) return 0;
-  const cutoff = Date.now() - days * 86_400_000;
-  const kept = data.trash.filter((item) => (Number(item?.deletedAt) || 0) >= cutoff);
-  const removed = data.trash.length - kept.length;
-  if (removed > 0) data.trash = kept;
-  return removed;
-}
-
-function trashSummary(item) {
-  const entry = item?.entry || {};
-  return {
-    id: item.id,
-    title: entry.title || '',
-    host: entry.host || '',
-    username: entry.username || '',
-    deletedAt: Number(item.deletedAt) || 0,
-    hasTotp: Boolean(entry.totpSecret),
-    hasPasskey: Boolean(entry.passkey?.credentialId || entry.passkey?.rpId),
-  };
-}
-
-function pushPasswordHistory(entry) {
-  if (!entry?.password) return;
-  const history = Array.isArray(entry.history) ? entry.history : [];
-  entry.history = [
-    { password: entry.password, changedAt: entryTime(entry) },
-    ...history.filter((item) => item && item.password !== entry.password),
-  ].slice(0, 5);
-}
-
 function normalizeProfileInput(input = {}) {
   const clamp = (value, limit = 200) => String(value ?? '').trim().slice(0, limit);
   const fields = Array.isArray(input.fields)
@@ -2368,6 +2838,10 @@ function normalizeProfileInput(input = {}) {
     company: clamp(input.company),
     website: clamp(input.website, 300),
     notes: clamp(input.notes, 2000),
+    cardNumber: clamp(input.cardNumber, 32).replace(/[\s-]/g, ''),
+    cardHolder: clamp(input.cardHolder, 120),
+    cardExpiry: clamp(input.cardExpiry, 7),
+    cardCvc: clamp(input.cardCvc, 4),
     fields,
   };
 }
@@ -2383,6 +2857,10 @@ function safeProfile(profile) {
     company: profile.company,
     website: profile.website,
     notes: profile.notes,
+    cardNumber: profile.cardNumber || '',
+    cardHolder: profile.cardHolder || '',
+    cardExpiry: profile.cardExpiry || '',
+    cardCvc: profile.cardCvc || '',
     fields: Array.isArray(profile.fields) ? profile.fields : [],
     updatedAt: Number(profile.updatedAt) || 0,
   };
@@ -2452,6 +2930,7 @@ async function upsertCredential(input, hostOverride) {
     if (input.title) covering.title = normalized.title;
     if (input.notes) covering.notes = normalized.notes;
     if (input.url) covering.url = normalized.url;
+    if (input.urls !== undefined) covering.urls = normalized.urls;
     if (input.favorite !== undefined) covering.favorite = Boolean(input.favorite);
     if (input.tags !== undefined) covering.tags = normalizeTags(input.tags);
     if (input.folder !== undefined) covering.folder = clampText(input.folder, 80).trim();
@@ -2638,16 +3117,11 @@ async function mergeImported(rows, source) {
 /* ------------------------------------------------------------------ */
 
 async function validateMasterPassword(password) {
-  if (typeof password !== 'string' || password.length < 10) {
-    throw new Error('主密码至少需要 10 个字符');
-  }
-  if (password.length > 1024) throw new Error('主密码过长');
-  if (isCommonPassword(password)) throw new Error('该主密码太常见，请更换一个更安全的主密码');
-  // Local-only zxcvbn estimate; nothing leaves the device.
-  const strength = await evaluateMasterPassword(password);
-  if (strength.blocked) {
-    throw new Error(strength.message || '主密码强度不足，请更换一个更长的随机密码');
-  }
+  // The zxcvbn estimate runs in the extension pages before they send
+  // SV_SETUP / SV_CREATE_VAULT / SV_CHANGE_MASTER; the worker keeps only
+  // the cheap checks from lib/master-policy.js so its cold start stays small.
+  const error = masterPasswordPolicyError(password);
+  if (error) throw new Error(error);
 }
 
 /** Tell every http(s) tab that the vault is now usable, without a reload. */
@@ -3031,8 +3505,13 @@ async function verifyPassword(password, keyFileBase64 = '') {
 }
 
 async function wipeVault() {
+  sessionGeneration += 1;
+  lockInProgress += 1;
+  try {
   session = null;
   lastSessionPersist = 0;
+  await sessionPersistChain;
+  await clearNeverLockCopy();
   await ensureVaultIndex();
   await forgetDeviceBindingsForVaults((vaultIndexCache || []).map((item) => item.id));
   try {
@@ -3059,6 +3538,9 @@ async function wipeVault() {
   await writeSessionArea(STORAGE.pending, []);
   await refreshBadge();
   return { wiped: true };
+  } finally {
+    lockInProgress -= 1;
+  }
 }
 
 const RESTORE_SETTING_KEYS = [
@@ -3083,6 +3565,7 @@ const RESTORE_SETTING_KEYS = [
   'lockOnSystemIdle',
   'portIsolation',
   'kdfAlgorithm',
+  'notify',
 ];
 
 function backupSettingsSnapshot() {
@@ -3091,6 +3574,7 @@ function backupSettingsSnapshot() {
   for (const key of RESTORE_SETTING_KEYS) snapshot[key] = settings[key];
   snapshot.isolatedDomains = [...(settings.isolatedDomains || [])];
   snapshot.siteExceptions = { ...(settings.siteExceptions || {}) };
+  snapshot.notify = normalizeNotify(settings.notify);
   return snapshot;
 }
 
@@ -3098,7 +3582,7 @@ function normalizeRestoredSettings(input) {
   if (!input || typeof input !== 'object') return {};
   const output = {};
   const minutes = Number(input.autoLockMinutes);
-  if (Number.isFinite(minutes) && minutes >= 0 && minutes <= 240) {
+  if (Number.isFinite(minutes) && (minutes === -1 || (minutes >= 0 && minutes <= 240))) {
     output.autoLockMinutes = Math.round(minutes);
   }
   const clipboard = Number(input.clipboardClearSeconds);
@@ -3129,6 +3613,9 @@ function normalizeRestoredSettings(input) {
   }
   if (input.siteExceptions !== undefined) {
     output.siteExceptions = normalizeSiteExceptions(input.siteExceptions);
+  }
+  if (input.notify !== undefined) {
+    output.notify = normalizeNotify(input.notify);
   }
   if (input.savePromptPosition !== undefined) {
     const positions = ['top-left', 'top-right', 'bottom-left', 'bottom-right', 'center'];
@@ -3199,6 +3686,9 @@ async function checkSave(host, port, username, password) {
         normalizePort(entry.port) === normalizePort(port),
     ) || s.data.entries.find(sameUser);
   if (existing && existing.password === password) return { offer: false };
+  if (!notifyEnabled(settingsCache, existing ? 'saveUpdate' : 'saveNew')) {
+    return { offer: false };
+  }
 
   const list = await readPending();
   const filtered = list.filter(
@@ -3279,7 +3769,7 @@ async function handleMessage(message, sender) {
     case 'SV_GET_STATUS': {
       await getSettings();
       const initialized = Boolean(await getVaultBlob());
-      const meta = await readSessionArea(STORAGE.session, null);
+      const meta = await readSessionMeta();
       const lastActivity = session?.lastActivity || meta?.lastActivity;
       let locked = !meta?.keyJwk || sessionExpired({ lastActivity });
       if (locked && session) await lockVault({ broadcast: false });
@@ -3346,13 +3836,15 @@ async function handleMessage(message, sender) {
       });
 
     case 'SV_UNLOCK':
-      return enqueue(() =>
-        unlockVault(
+      return enqueue(async () => {
+        const result = await unlockVault(
           message.password,
           String(message.keyFileBase64 || ''),
           String(message.vaultId || ''),
-        ),
-      );
+        );
+        void recordActivity('unlock', '');
+        return result;
+      });
 
     case 'SV_GET_VAULTS':
       return vaultListPayload();
@@ -3458,7 +3950,17 @@ async function handleMessage(message, sender) {
     case 'SV_GENERATE_PASSWORD': {
       // Used by the inline "generate strong password" chip on signup forms and
       // by the popup generator. Generation is pure local randomness.
-      const options = message.options && typeof message.options === 'object' ? message.options : {};
+      const rawOptions = message.options && typeof message.options === 'object' ? message.options : {};
+      let options = { ...rawOptions };
+      if (Object.keys(options).length === 0) {
+        const settings = await getSettings();
+        const host = message.host ? normalizeHost(String(message.host)) : '';
+        const rule = host && settings.generatorSiteRules ? settings.generatorSiteRules[host] : null;
+        options = rule ? { ...rule } : { ...(settings.generatorOptions || {}) };
+      }
+      if (options.mode === 'passphrase' || message.mode === 'passphrase') {
+        return { password: generatePassphrase(options), mode: 'passphrase' };
+      }
       const password = generatePassword({
         length: options.length,
         lower: options.lower,
@@ -3467,6 +3969,126 @@ async function handleMessage(message, sender) {
         symbols: options.symbols,
       });
       return { password };
+    }
+
+    case 'SV_REAUTH': {
+      // Sensitive entries: re-verify the master password before a fill is
+      // allowed. The grant lives in memory for 5 minutes only.
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
+      await requireUnlocked();
+      await verifyPassword(String(message.password || ''), String(message.keyFileBase64 || ''));
+      if (!session) throw new Error('密码库已锁定');
+      session.reauthUntil = Date.now() + 5 * 60 * 1000;
+      touchSession();
+      void recordActivity('reauth', '');
+      return { ok: true, reauthUntil: session.reauthUntil };
+    }
+
+    case 'SV_SEARCH_ENTRIES': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
+      const s = await requireUnlocked();
+      const travel = await getTravel();
+      const query = String(message.query || '').trim();
+      const limit = Math.min(200, Math.max(1, Number(message.limit) || 50));
+      if (!query) return { entries: [], total: 0 };
+      const breachDict = await loadBreachDictionary();
+      const matches = [];
+      for (const entry of s.data.entries) {
+        if (travelHides(entry, travel)) continue;
+        const info = safeEntry(entry);
+        info.http = /^http:\/\//i.test(entry.url || '');
+        info.breached = await isPasswordBreached(breachDict, entry.password);
+        if (!entryMatchesQuery(info, query)) continue;
+        matches.push(info);
+      }
+      return { entries: matches.slice(0, limit), total: matches.length };
+    }
+
+    case 'SV_GET_ACTIVITY': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
+      const list = await readLocal(STORAGE.activityLog, []);
+      return { entries: Array.isArray(list) ? list : [] };
+    }
+
+    case 'SV_CLEAR_ACTIVITY': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
+      await writeLocal(STORAGE.activityLog, []);
+      return { ok: true };
+    }
+
+    case 'SV_IMPORT_BREACH_DICT': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
+      await requireUnlocked();
+      const text = String(message.text || '');
+      if (!text.trim()) throw new Error('词典文件为空');
+      const parsed = parseBreachDictionary(text);
+      const set = new Set(parsed.hashes);
+      for (const plain of parsed.plaintexts) {
+        set.add((await sha1Hex(plain)).toUpperCase());
+      }
+      if (!set.size) {
+        throw new Error('没有识别到有效的 SHA-1 哈希或密码行');
+      }
+      const record = {
+        hashes: [...set].join('\n'),
+        count: set.size,
+        plaintextCount: parsed.plaintexts.length,
+        importedAt: Date.now(),
+        name: clampText(message.name || '', 120),
+      };
+      await writeLocal(BREACH_DICT_KEY, record);
+      breachDictCache = { set, ...breachDictStatus(record) };
+      void recordActivity('import', '离线泄露词典');
+      return {
+        ok: true,
+        count: record.count,
+        plaintextCount: record.plaintextCount,
+        skipped: parsed.skipped,
+        importedAt: record.importedAt,
+        name: record.name,
+      };
+    }
+
+    case 'SV_GET_BREACH_STATUS': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
+      await requireUnlocked();
+      return { ok: true, ...breachDictStatus(await loadBreachDictionary()) };
+    }
+
+    case 'SV_CLEAR_BREACH_DICT': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
+      await requireUnlocked();
+      await writeLocal(BREACH_DICT_KEY, null);
+      breachDictCache = emptyBreachDict();
+      return { ok: true };
+    }
+
+    case 'SV_UPGRADE_HTTP_ENTRIES': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
+      return enqueue(async () => {
+        const s = await requireUnlocked();
+        const ids = Array.isArray(message.ids) ? message.ids.map(String) : null;
+        const upgrade = (value) =>
+          typeof value === 'string' ? value.replace(/^http:\/\//i, 'https://') : value;
+        const now = Date.now();
+        let upgraded = 0;
+        for (const entry of s.data.entries) {
+          if (ids && !ids.includes(entry.id)) continue;
+          const nextUrl = upgrade(entry.url || '');
+          const nextUrls = Array.isArray(entry.urls) ? entry.urls.map(upgrade) : entry.urls;
+          const changed =
+            nextUrl !== (entry.url || '') ||
+            JSON.stringify(nextUrls || []) !== JSON.stringify(entry.urls || []);
+          if (!changed) continue;
+          entry.url = nextUrl;
+          if (Array.isArray(nextUrls)) entry.urls = nextUrls;
+          entry.updatedAt = now;
+          upgraded += 1;
+        }
+        if (upgraded) await saveVault();
+        if (upgraded) void recordActivity('update', '批量升级 HTTPS');
+        return { upgraded };
+      });
     }
 
     case 'SV_WIPE':
@@ -3539,8 +4161,156 @@ async function handleMessage(message, sender) {
     case 'SV_WEBDAV_BACKUP_RUN':
       return webdavAutoBackupTick({ force: message.force !== false });
 
+    case 'SV_WEBDAV_TEST': {
+      if (!isExtensionPage(sender)) throw new Error('仅设置页面可执行此操作');
+      const config = webdavConfig();
+      if (!config) throw new Error('请先配置 WebDAV 备份');
+      const started = Date.now();
+      try {
+        const result = await nativeRequest(
+          'webdav-status',
+          {
+            config,
+            vaultId: session?.vaultId || activeVaultId || DEFAULT_VAULT_ID,
+            etag: '',
+          },
+          15000,
+        );
+        const latencyMs = Date.now() - started;
+        if (!result?.ok) {
+          return { ok: false, latencyMs, error: result?.error || '连接失败' };
+        }
+        return {
+          ok: true,
+          latencyMs,
+          exists: Boolean(result.exists),
+          revision: Number(result.revision) || 0,
+          updatedAt: Number(result.updatedAt) || 0,
+          path: result.path || '',
+        };
+      } catch (error) {
+        return { ok: false, latencyMs: Date.now() - started, error: String(error?.message || error) };
+      }
+    }
+
     case 'SV_WEBDAV_RESTORE': {
       return webdavRestoreBackup(
+        String(message.password || ''),
+        String(message.keyFileBase64 || ''),
+        sender,
+      );
+    }
+
+    case 'SV_BACKUP_GET_CONFIG': {
+      if (!isExtensionPage(sender)) throw new Error('仅设置页面可执行该操作');
+      await requireUnlocked();
+      const provider = String(message.provider || '');
+      if (!['localdir', 's3'].includes(provider)) throw new Error('未知的备份方式');
+      return {
+        ok: true,
+        provider,
+        config: session?.data?.[provider] ? publicBackupConfig(provider, session.data[provider]) : null,
+      };
+    }
+
+    case 'SV_SET_BACKUP_CONFIG': {
+      if (!isExtensionPage(sender)) throw new Error('仅设置页面可配置备份');
+      await requireUnlocked();
+      const provider = String(message.provider || '');
+      if (!['localdir', 's3'].includes(provider)) throw new Error('未知的备份方式');
+      const raw = message.config || {};
+      const previous = session?.data?.[provider] || null;
+      let config;
+      if (provider === 'localdir') {
+        config = sanitizeLocaldirConfig(raw);
+        session.data.localdir = config;
+      } else {
+        config = sanitizeS3Config(raw, previous);
+        session.data.s3 = config;
+      }
+      await saveVault();
+      return { ok: true, provider, config: publicBackupConfig(provider, config) };
+    }
+
+    case 'SV_CLEAR_BACKUP_CONFIG': {
+      if (!isExtensionPage(sender)) throw new Error('仅设置页面可配置备份');
+      await requireUnlocked();
+      const provider = String(message.provider || '');
+      if (!['localdir', 's3'].includes(provider)) throw new Error('未知的备份方式');
+      if (session.data[provider]) {
+        delete session.data[provider];
+        await saveVault();
+      }
+      await removeLocal(backupMetaKey(provider));
+      return { ok: true, provider, configured: false };
+    }
+
+    case 'SV_BACKUP_TEST': {
+      if (!isExtensionPage(sender)) throw new Error('仅设置页面可执行此操作');
+      await requireUnlocked();
+      const provider = String(message.provider || '');
+      if (!BACKUP_PROVIDERS.includes(provider)) throw new Error('未知的备份方式');
+      const started = Date.now();
+      try {
+        const config = backupConfigFor(provider);
+        const result = await nativeRequest(
+          `${provider}-status`,
+          {
+            config,
+            vaultId: session?.vaultId || activeVaultId || DEFAULT_VAULT_ID,
+            etag: '',
+          },
+          15000,
+        );
+        const latencyMs = Date.now() - started;
+        if (!result?.ok) return { ok: false, latencyMs, error: result?.error || '连接失败' };
+        return {
+          ok: true,
+          latencyMs,
+          exists: Boolean(result.exists),
+          revision: Number(result.revision) || 0,
+          updatedAt: Number(result.updatedAt) || 0,
+          path: result.path || '',
+        };
+      } catch (error) {
+        return { ok: false, latencyMs: Date.now() - started, error: String(error?.message || error) };
+      }
+    }
+
+    case 'SV_BACKUP_NOW': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
+      const provider = String(message.provider || '');
+      if (!BACKUP_PROVIDERS.includes(provider)) throw new Error('未知的备份方式');
+      return providerBackupNow(provider, sender);
+    }
+
+    case 'SV_BACKUP_STATUS': {
+      if (!isExtensionPage(sender)) throw new Error('仅设置页面可执行该操作');
+      const provider = String(message.provider || '');
+      if (!BACKUP_PROVIDERS.includes(provider)) throw new Error('未知的备份方式');
+      return { ok: true, ...(await providerBackupStatus(provider)) };
+    }
+
+    case 'SV_BACKUP_HISTORY': {
+      const provider = String(message.provider || '');
+      if (!BACKUP_PROVIDERS.includes(provider)) throw new Error('未知的备份方式');
+      return providerHistory(provider, sender);
+    }
+
+    case 'SV_BACKUP_PRUNE': {
+      const provider = String(message.provider || '');
+      if (!BACKUP_PROVIDERS.includes(provider)) throw new Error('未知的备份方式');
+      return providerPruneNow(provider, sender, {
+        keep: message.keep,
+        olderThanDays: message.olderThanDays,
+      });
+    }
+
+    case 'SV_BACKUP_RESTORE': {
+      const provider = String(message.provider || '');
+      if (!BACKUP_PROVIDERS.includes(provider)) throw new Error('未知的备份方式');
+      return providerRestoreBackup(
+        provider,
         String(message.password || ''),
         String(message.keyFileBase64 || ''),
         sender,
@@ -3595,18 +4365,29 @@ async function handleMessage(message, sender) {
       if (!isExtensionPage(sender)) throw new Error('仅设置页面可恢复同步快照');
       const snapshot = await readLocal(STORAGE.webdavSnapshot);
       if (!snapshot?.blob?.box) throw new Error('没有可恢复的同步快照');
-      await writeLocal(STORAGE.vault, snapshot.blob);
-      await removeLocal(STORAGE.webdavSnapshot);
-      await writeLocal(STORAGE.webdavRestoreGuard, true);
-      await lockVault({ broadcast: true });
-      return { ok: true, restoredAt: Number(snapshot.savedAt) || 0 };
+      return enqueue(() =>
+        runSyncExclusive(async () => {
+          await writeLocal(STORAGE.vault, snapshot.blob);
+          await removeLocal(STORAGE.webdavSnapshot);
+          await writeLocal(STORAGE.webdavRestoreGuard, true);
+          await markRestoreConflict(
+            snapshot.blob,
+            '已恢复本地快照，但同步宿主上还有另一份；请选择保留哪个版本',
+          );
+          await lockVault({ broadcast: true });
+          return { ok: true, restoredAt: Number(snapshot.savedAt) || 0 };
+        }),
+      );
     }
 
     case 'SV_SYNC_STATUS':
       await syncMetaReady;
       await getSettings();
       try {
-        await refreshNativeStatus();
+        // The caller gets the payload directly; broadcasting it back would let
+        // every open options page re-render and re-query the host, which used
+        // to snowball into a tight loop.
+        await refreshNativeStatus({ silent: true });
       } catch {
         /* refreshNativeStatus records the classified error */
       }
@@ -3622,6 +4403,56 @@ async function handleMessage(message, sender) {
       if (!isExtensionPage(sender)) throw new Error('仅扩展页面可处理同步冲突');
       await requireUnlocked();
       return resolveSyncConflict(String(message.strategy || ''));
+
+    case 'SV_SYNC_REMOTE_INFO': {
+      // Cheap, decrypt-free answer to "does the host hold a *different*
+      // vault?" — used to offer the takeover entry instead of silently
+      // pretending the two vaults are in sync.
+      let status;
+      try {
+        status = await refreshNativeStatus({ silent: true });
+      } catch (error) {
+        return { ok: true, available: false, exists: false, differs: false, error: error?.message || String(error) };
+      }
+      const blob = await getVaultBlob();
+      const localIdentity = vaultIdentity(blob);
+      if (!status?.exists) return { ok: true, available: true, exists: false, differs: false, localIdentity };
+      const revision = Number(status.revision) || 0;
+      // Pulling the whole vault just to learn its identity is expensive, so
+      // remember which revision the cached identity belongs to.
+      const probeVaultId = session?.vaultId || activeVaultId || DEFAULT_VAULT_ID;
+      let remoteIdentity = syncInfo.remoteIdentityVaultId === probeVaultId ? syncInfo.remoteIdentity : 0;
+      let remoteKeyFile = syncInfo.remoteKeyFile === true;
+      if (!remoteIdentity || syncInfo.remoteIdentityRevision !== revision) {
+        const probe = await syncRequest('pull', {}, 25000);
+        remoteIdentity = vaultIdentity(probe?.vault);
+        remoteKeyFile = probe?.vault?.keyFile === true;
+        syncInfo.remoteIdentity = remoteIdentity;
+        syncInfo.remoteIdentityRevision = revision;
+        syncInfo.remoteIdentityVaultId = probeVaultId;
+        syncInfo.remoteKeyFile = remoteKeyFile;
+      }
+      const differs = Boolean(localIdentity && remoteIdentity && localIdentity !== remoteIdentity);
+      return {
+        ok: true,
+        available: true,
+        exists: true,
+        differs,
+        localIdentity,
+        remoteIdentity,
+        remoteKeyFile,
+        revision,
+      };
+    }
+
+    case 'SV_SYNC_TAKEOVER': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可以替换本机密码库');
+      return adoptRemoteVault(
+        String(message.password || ''),
+        String(message.keyFileBase64 || ''),
+        message.webdav ? sanitizeWebdavConfig(message.webdav) : null,
+      );
+    }
 
     case 'SV_SYNC_PULL':
       await requireUnlocked();
@@ -3671,7 +4502,7 @@ async function handleMessage(message, sender) {
       const vaultBlob = await getVaultBlob();
       const initialized = Boolean(vaultBlob);
       const keyFile = Boolean(vaultBlob?.keyFile);
-      const meta = await readSessionArea(STORAGE.session, null);
+      const meta = await readSessionMeta();
       const lastActivity = session?.lastActivity || meta?.lastActivity;
       const expired = !meta?.keyJwk || sessionExpired({ lastActivity });
       if (expired) {
@@ -3711,6 +4542,7 @@ async function handleMessage(message, sender) {
         initialized,
         locked: false,
         keyFile,
+        lastActivity: session?.lastActivity || lastActivity,
         host,
         port,
         siteKey,
@@ -3720,6 +4552,7 @@ async function handleMessage(message, sender) {
         matches,
         pending,
         settings: settingsCache,
+        reauthActive: Boolean(session?.reauthUntil && Date.now() < session.reauthUntil),
         ...vaultsPayload,
         stats: {
           total: session.data.entries.length,
@@ -3802,8 +4635,12 @@ async function handleMessage(message, sender) {
       if (!targetHost || !entryMatches(entry, targetHost, targetPort)) {
         throw new Error('该账号不属于当前网站，已阻止填充');
       }
+      if (entry.requireReauth && !(session.reauthUntil && Date.now() < session.reauthUntil)) {
+        throw new Error('该账号已开启二次验证，请先在 SubVault 弹窗或设置页验证主密码后再填充');
+      }
       entry.lastUsedAt = Date.now();
       await saveVault();
+      void recordActivity('fill', entry.title || entry.host || '');
       let totpCode = '';
       if (entry.totpSecret) {
         try {
@@ -3819,6 +4656,11 @@ async function handleMessage(message, sender) {
         title: entry.title,
         totpCode,
         fillSequence: Array.isArray(entry.fillSequence) ? entry.fillSequence : [],
+        customFields: (Array.isArray(entry.customFields) ? entry.customFields : []).map((field) => ({
+          label: field.label,
+          value: field.value,
+          secret: Boolean(field.secret),
+        })),
       };
     }
 
@@ -4046,6 +4888,7 @@ async function handleMessage(message, sender) {
         counts.set(entry.password, (counts.get(entry.password) || 0) + 1);
       }
       const now = Date.now();
+      const breachDict = await loadBreachDictionary();
       const maxAgeDays = normalizePasswordMaxAge(settingsCache?.passwordMaxAgeDays);
       const weakPasswords = new Map();
       const isWeak = async (password) => {
@@ -4063,10 +4906,13 @@ async function handleMessage(message, sender) {
       for (const entry of sortEntries(visibleEntries)) {
         const info = safeEntry(entry);
         info.weak = await isWeak(entry.password);
+        info.breached = await isPasswordBreached(breachDict, entry.password);
         info.reused = (counts.get(entry.password) || 0) > 1;
         info.ageDays = Math.max(0, Math.floor((now - entryTime(entry)) / 86_400_000));
         info.old = maxAgeDays > 0 && info.ageDays > maxAgeDays;
         info.http = /^http:\/\//i.test(entry.url || '');
+        info.expiry = expiryStatus(entry.expiresAt, now);
+        info.expiresInDays = daysUntilExpiry(entry.expiresAt, now);
         entries.push(info);
       }
       return {
@@ -4075,9 +4921,16 @@ async function handleMessage(message, sender) {
           total: visibleEntries.length,
           hosts: new Set(visibleEntries.map((entry) => entry.host)).size,
           weak: entries.filter((entry) => entry.weak).length,
+          breached: entries.filter((entry) => entry.breached).length,
+          breachDict: breachDictStatus(breachDict),
           reused: entries.filter((entry) => entry.reused).length,
           old: entries.filter((entry) => entry.old).length,
           http: entries.filter((entry) => entry.http).length,
+          expired: entries.filter((entry) => entry.expiry === 'expired').length,
+          expiring: entries.filter((entry) => entry.expiry === 'expiring').length,
+          attachments: entries.filter((entry) => entry.hasAttachments).length,
+          customFields: entries.filter((entry) => entry.customFieldCount > 0).length,
+          reauth: entries.filter((entry) => entry.requireReauth).length,
           maxAgeDays,
           trash: Array.isArray(s.data.trash) ? s.data.trash.length : 0,
           totp: entries.filter((entry) => entry.hasTotp).length,
@@ -4138,6 +4991,10 @@ async function handleMessage(message, sender) {
           folder: entry.folder || '',
           favorite: Boolean(entry.favorite),
           passwordChangedAt: entryTime(entry),
+          customFields: normalizeCustomFields(entry.customFields),
+          expiresAt: normalizeExpiresAt(entry.expiresAt),
+          requireReauth: Boolean(entry.requireReauth),
+          attachments: normalizeAttachments(entry.attachments),
         })),
       };
     }
@@ -4172,6 +5029,10 @@ async function handleMessage(message, sender) {
         tags: Array.isArray(entry.tags) ? entry.tags : [],
         folder: entry.folder || '',
         historyCount: Array.isArray(entry.history) ? entry.history.length : 0,
+        customFields: normalizeCustomFields(entry.customFields),
+        expiresAt: normalizeExpiresAt(entry.expiresAt),
+        requireReauth: Boolean(entry.requireReauth),
+        attachments: normalizeAttachments(entry.attachments),
       };
     }
 
@@ -4193,12 +5054,42 @@ async function handleMessage(message, sender) {
       return enqueue(async () => {
         const s = await requireUnlocked();
         const ids = new Set(Array.isArray(message.ids) ? message.ids : []);
+        const hasFavorite = Object.prototype.hasOwnProperty.call(message, 'favorite');
+        const folder = typeof message.folder === 'string' ? clampText(message.folder, 80).trim() : null;
+        const addTags = normalizeTags(message.addTags ?? []);
+        const removeTags = normalizeTags(message.removeTags ?? []);
         let updated = 0;
         for (const entry of s.data.entries) {
           if (!ids.has(entry.id)) continue;
-          entry.favorite = Boolean(message.favorite);
-          entry.updatedAt = Date.now();
-          updated += 1;
+          let changed = false;
+          if (hasFavorite && Boolean(entry.favorite) !== Boolean(message.favorite)) {
+            entry.favorite = Boolean(message.favorite);
+            changed = true;
+          }
+          if (folder !== null && (entry.folder || '') !== folder) {
+            entry.folder = folder;
+            changed = true;
+          }
+          if (addTags.length) {
+            const current = normalizeTags(entry.tags || []);
+            const merged = normalizeTags([...current, ...addTags]);
+            if (merged.length !== current.length || merged.some((tag, index) => tag !== current[index])) {
+              entry.tags = merged;
+              changed = true;
+            }
+          }
+          if (removeTags.length) {
+            const current = normalizeTags(entry.tags || []);
+            const kept = current.filter((tag) => !removeTags.includes(tag));
+            if (kept.length !== current.length) {
+              entry.tags = kept;
+              changed = true;
+            }
+          }
+          if (changed) {
+            entry.updatedAt = Date.now();
+            updated += 1;
+          }
         }
         if (updated) await saveVault();
         return { updated };
@@ -4330,7 +5221,11 @@ async function handleMessage(message, sender) {
 
     case 'SV_ADD_ENTRY': {
       if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
-      return enqueue(() => upsertCredential(message.entry || {}, message.entry?.host));
+      return enqueue(async () => {
+        const result = await upsertCredential(message.entry || {}, message.entry?.host);
+        void recordActivity('add', String(message.entry?.title || message.entry?.host || ''));
+        return result;
+      });
     }
 
     case 'SV_UPDATE_ENTRY': {
@@ -4353,6 +5248,7 @@ async function handleMessage(message, sender) {
         if (passwordChanged) entry.passwordChangedAt = now;
         else if (!entry.passwordChangedAt) entry.passwordChangedAt = entryTime(entry) || now;
         await saveVault();
+        void recordActivity('update', entry.title || entry.host || '');
         return { updated: true, id: entry.id, passwordChanged };
       });
     }
@@ -4365,6 +5261,7 @@ async function handleMessage(message, sender) {
         if (!entry) throw new Error('账号不存在');
         const [trashId] = moveEntriesToTrash(s.data, [entry]);
         await saveVault();
+        void recordActivity('delete', entry.title || entry.host || '');
         return { deleted: true, trashId };
       });
     }
@@ -4738,8 +5635,16 @@ async function handleMessage(message, sender) {
             await writeSessionArea(STORAGE.pending, []);
             await refreshBadge();
             if (restoreSettings) await restoreBackupPreferences(payload);
+            // A replace restore swaps the whole vault, so the sync host still
+            // holds the pre-restore copy. Surface that instead of silently
+            // pushing over it or letting the next poll pull it back.
+            const conflict = await markRestoreConflict(
+              await getVaultBlob(),
+              '已用备份覆盖恢复密码库，但同步宿主上还有另一份；请选择保留哪个版本',
+            );
             return {
               replaced: true,
+              conflict,
               imported: data.entries.length,
               updated: 0,
               merged: 0,
@@ -4843,8 +5748,8 @@ async function handleMessage(message, sender) {
       const next = {};
       if (patch.autoLockMinutes !== undefined) {
         const minutes = Number(patch.autoLockMinutes);
-        if (!Number.isFinite(minutes) || minutes < 0 || minutes > 240) {
-          throw new Error('自动锁定时间需在 0–240 分钟之间');
+        if (!Number.isFinite(minutes) || (minutes < 0 && minutes !== -1) || minutes > 240) {
+          throw new Error('自动锁定时间需为 -1（永不锁定）或 0–240 分钟');
         }
         next.autoLockMinutes = Math.round(minutes);
       }
@@ -4872,6 +5777,20 @@ async function handleMessage(message, sender) {
       if (patch.generatorOptions !== undefined) {
         next.generatorOptions = normalizeGeneratorOptions(patch.generatorOptions);
       }
+      if (patch.generatorSiteRules !== undefined) {
+        if (
+          !patch.generatorSiteRules ||
+          typeof patch.generatorSiteRules !== 'object' ||
+          Array.isArray(patch.generatorSiteRules)
+        ) {
+          throw new Error('站点生成规则格式无效');
+        }
+        next.generatorSiteRules = normalizeGeneratorSiteRules(patch.generatorSiteRules);
+      }
+      if (patch.savedViews !== undefined) {
+        if (!Array.isArray(patch.savedViews)) throw new Error('保存的搜索格式无效');
+        next.savedViews = normalizeSavedViews(patch.savedViews);
+      }
       if (patch.kdfAlgorithm !== undefined) {
         if (!['argon2id', 'pbkdf2'].includes(patch.kdfAlgorithm)) {
           throw new Error('KDF 算法无效');
@@ -4888,26 +5807,28 @@ async function handleMessage(message, sender) {
       if (patch.syncScheduleTime !== undefined) {
         next.syncScheduleTime = normalizeSyncTime(patch.syncScheduleTime);
       }
-      if (patch.webdavAutoBackupHours !== undefined) {
-        const hours = Number(patch.webdavAutoBackupHours);
-        if (!Number.isFinite(hours) || hours < 1 || hours > 168) {
-          throw new Error('自动备份间隔需在 1–168 小时之间');
+      for (const prefix of ['webdav', 'localdir', 's3']) {
+        if (patch[`${prefix}AutoBackupHours`] !== undefined) {
+          const hours = Number(patch[`${prefix}AutoBackupHours`]);
+          if (!Number.isFinite(hours) || hours < 1 || hours > 168) {
+            throw new Error('自动备份间隔需在 1–168 小时之间');
+          }
+          next[`${prefix}AutoBackupHours`] = Math.round(hours);
         }
-        next.webdavAutoBackupHours = Math.round(hours);
-      }
-      if (patch.webdavKeepCopies !== undefined) {
-        const keep = Number(patch.webdavKeepCopies);
-        if (!Number.isFinite(keep) || keep < 0 || keep > 200) {
-          throw new Error('保留份数需在 0–200 之间');
+        if (patch[`${prefix}KeepCopies`] !== undefined) {
+          const keep = Number(patch[`${prefix}KeepCopies`]);
+          if (!Number.isFinite(keep) || keep < 0 || keep > 200) {
+            throw new Error('保留份数需在 0–200 之间');
+          }
+          next[`${prefix}KeepCopies`] = Math.round(keep);
         }
-        next.webdavKeepCopies = Math.round(keep);
-      }
-      if (patch.webdavArchiveDays !== undefined) {
-        const days = Number(patch.webdavArchiveDays);
-        if (!Number.isFinite(days) || days < 0 || days > 3650) {
-          throw new Error('历史副本保留天数需在 0–3650 之间');
+        if (patch[`${prefix}ArchiveDays`] !== undefined) {
+          const days = Number(patch[`${prefix}ArchiveDays`]);
+          if (!Number.isFinite(days) || days < 0 || days > 3650) {
+            throw new Error('历史副本保留天数需在 0–3650 之间');
+          }
+          next[`${prefix}ArchiveDays`] = Math.round(days);
         }
-        next.webdavArchiveDays = Math.round(days);
       }
       if (patch.passwordMaxAgeDays !== undefined) {
         const days = Number(patch.passwordMaxAgeDays);
@@ -4965,6 +5886,8 @@ async function handleMessage(message, sender) {
         'lockOnSystemIdle',
         'portIsolation',
         'webdavAutoBackup',
+        'localdirAutoBackup',
+        's3AutoBackup',
       ]) {
         if (patch[key] !== undefined) next[key] = Boolean(patch[key]);
       }
@@ -4989,13 +5912,32 @@ async function handleMessage(message, sender) {
         if (Object.keys(cleaned).length > 500) throw new Error('站点例外最多 500 个');
         next.siteExceptions = cleaned;
       }
+      if (patch.notify !== undefined) {
+        if (!patch.notify || typeof patch.notify !== 'object' || Array.isArray(patch.notify)) {
+          throw new Error('提示消息设置格式无效');
+        }
+        const currentSettings = await getSettings();
+        next.notify = normalizeNotify({ ...currentSettings.notify, ...patch.notify });
+      }
       const saved = await saveSettings(next);
       touchSession();
-      if (
-        next.webdavAutoBackup !== undefined ||
-        next.webdavAutoBackupHours !== undefined
-      ) {
-        await scheduleWebdavAutoBackup();
+      if (next.autoLockMinutes !== undefined) {
+        if (next.autoLockMinutes === -1) {
+          // Switching to "never lock" while unlocked: persist the copy now so
+          // it survives even an immediate browser restart.
+          if (session) await persistSession();
+        } else {
+          await clearNeverLockCopy();
+          if (session) session.neverLockPersisted = false;
+        }
+      }
+      for (const prefix of ['webdav', 'localdir', 's3']) {
+        if (
+          patch[`${prefix}AutoBackup`] !== undefined ||
+          patch[`${prefix}AutoBackupHours`] !== undefined
+        ) {
+          await scheduleProviderAutoBackup(prefix);
+        }
       }
       if (next.showIcon !== undefined) await buildContextMenus();
       if (next.syncTrigger !== undefined) {
@@ -5067,7 +6009,7 @@ async function initialize() {
   if (!stored) await writeLocal(STORAGE.settings, DEFAULT_SETTINGS);
   await chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
   await chrome.alarms.create(SYNC_ALARM_NAME, { periodInMinutes: 1 });
-  await scheduleWebdavAutoBackup();
+  for (const provider of BACKUP_PROVIDERS) await scheduleProviderAutoBackup(provider);
   await buildContextMenus();
   try {
     if (chrome.idle?.setDetectionInterval) chrome.idle.setDetectionInterval(60);
@@ -5075,7 +6017,7 @@ async function initialize() {
     /* idle API may be unavailable */
   }
   await readPending();
-  const meta = await readSessionArea(STORAGE.session, null);
+  const meta = await readSessionMeta();
   if (meta?.keyJwk && !sessionExpired(meta)) await loadSession();
   if (session) {
     scheduleAutoLock();
@@ -5122,7 +6064,16 @@ chrome.runtime.onStartup.addListener(() => {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === LOCK_ALARM_NAME) {
     void (async () => {
+      await getSettings();
+      const meta = await readSessionMeta();
       await loadSession();
+      if (!session) {
+        // loadSession() already dropped an expired session; still tell every
+        // tab and refresh the badge when this worker was just woken by the alarm.
+        if (meta) await lockVault();
+        else await refreshBadge();
+        return;
+      }
       const stillUnlocked = await enforceAutoLock();
       if (stillUnlocked) scheduleAutoLock();
     })().catch(() => {});
@@ -5136,6 +6087,14 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     void (async () => {
       await loadSession();
       await webdavAutoBackupTick();
+    })().catch(() => {});
+    return;
+  }
+  if (alarm.name === BACKUP_ALARM_NAMES.localdir || alarm.name === BACKUP_ALARM_NAMES.s3) {
+    const provider = alarm.name === BACKUP_ALARM_NAMES.localdir ? 'localdir' : 's3';
+    void (async () => {
+      await loadSession();
+      await providerAutoBackupTick(provider);
     })().catch(() => {});
     return;
   }
@@ -5153,7 +6112,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
       await enforceAutoLock();
       return;
     }
-    const meta = await readSessionArea(STORAGE.session, null);
+    const meta = await readSessionMeta();
     if (meta && sessionExpired(meta)) await removeSessionArea(STORAGE.session);
     await refreshBadge();
   })().catch((error) => {
@@ -5164,13 +6123,18 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 if (chrome.idle?.onStateChanged) {
   chrome.idle.onStateChanged.addListener((state) => {
     void (async () => {
-      if (!session) return;
       await getSettings();
-      if (state === 'locked' && settingsCache.lockOnSystemLock) {
-        await lockVault();
-      } else if (state === 'idle' && settingsCache.lockOnSystemIdle) {
-        await lockVault();
-      }
+      // -1 means "never lock": the system lock / idle triggers are disabled too.
+      if (Number(settingsCache.autoLockMinutes) < 0) return;
+      const shouldLock =
+        (state === 'locked' && settingsCache.lockOnSystemLock) ||
+        (state === 'idle' && settingsCache.lockOnSystemIdle);
+      if (!shouldLock) return;
+      // The worker may have been suspended when the system locked; reload the
+      // persisted session before deciding there is nothing to lock.
+      if (!session) await loadSession();
+      if (!session) return;
+      await lockVault();
     })().catch((error) => {
       console.error('[SubVault] idle lock failed:', error?.message || error);
     });
@@ -5178,14 +6142,20 @@ if (chrome.idle?.onStateChanged) {
 }
 
 if (chrome.tabs?.onActivated) {
-  chrome.tabs.onActivated.addListener(() => {
-    void refreshBadge();
+  chrome.tabs.onActivated.addListener(({ tabId }) => {
+    void refreshBadgeForTab(tabId);
   });
 }
 
 if (chrome.tabs?.onUpdated) {
-  chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
-    if (changeInfo.url || changeInfo.status === 'complete') void refreshBadge();
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo.url || changeInfo.status === 'complete') void refreshBadgeForTab(tabId);
+  });
+}
+
+if (chrome.tabs?.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    badgeTextCache.delete(tabId);
   });
 }
 

@@ -51,12 +51,19 @@ namespace SubVaultSync
                 return jsonSerializer;
             }
         }
+        private static string DataDirSource = "unknown";
+        private static string DataDirFallbackReason = "";
         private static readonly string DataDir = ResolveDataDir();
 
         private static string ResolveDataDir()
         {
             string custom = Environment.GetEnvironmentVariable("SUBVAULT_SYNC_DIR");
-            if (!String.IsNullOrEmpty(custom)) return custom;
+            if (!String.IsNullOrEmpty(custom))
+            {
+                DataDirSource = "env";
+                DataDirFallbackReason = "";
+                return custom;
+            }
 
             // The vault must not live next to the host binary: reinstalling or
             // moving the host would silently look like "vault disappeared" and
@@ -64,34 +71,53 @@ namespace SubVaultSync
             string stable = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "SubVaultSync");
-            try
+            string stableError;
+            if (TryPrepareDir(stable, out stableError))
             {
-                Directory.CreateDirectory(stable);
-                string probe = Path.Combine(stable, ".write-test");
-                File.WriteAllText(probe, "ok");
-                File.Delete(probe);
+                DataDirSource = "user";
+                DataDirFallbackReason = "";
                 MigrateLegacyData(stable);
                 return stable;
             }
-            catch
-            {
-            }
 
             // A locked-down profile: fall back to the host folder so sync still
-            // works for this install.
-            try
+            // works for this install, but remember why, so the extension can
+            // surface it instead of silently reading a different vault.
+            string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+            string exeError;
+            if (TryPrepareDir(exeDir, out exeError))
             {
-                string exeDir = AppDomain.CurrentDomain.BaseDirectory;
-                string probe = Path.Combine(exeDir, ".write-test");
-                File.WriteAllText(probe, "ok");
-                File.Delete(probe);
+                DataDirSource = "exe";
+                DataDirFallbackReason = stableError;
                 return Path.Combine(exeDir, "data");
             }
-            catch
-            {
-            }
 
+            DataDirSource = "temp";
+            DataDirFallbackReason = stableError + " / " + exeError;
             return Path.Combine(Path.GetTempPath(), "SubVaultSync");
+        }
+
+        /// <summary>
+        /// Creates the folder and proves it is writable with a throwaway file.
+        /// Returns false (with a reason) instead of throwing, so the caller can
+        /// report which location failed and why.
+        /// </summary>
+        private static bool TryPrepareDir(string dir, out string error)
+        {
+            error = "";
+            try
+            {
+                Directory.CreateDirectory(dir);
+                string probe = Path.Combine(dir, ".write-test-" + Guid.NewGuid().ToString("N"));
+                File.WriteAllText(probe, "ok");
+                File.Delete(probe);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = dir + " -> " + ex.GetType().Name + ": " + ex.Message;
+                return false;
+            }
         }
 
         /// <summary>
@@ -223,7 +249,10 @@ namespace SubVaultSync
                 { "exists", state != null },
                 { "revision", Revision(state) },
                 { "updatedAt", state != null && state.ContainsKey("updatedAt") ? state["updatedAt"] : 0 },
-                { "path", path }
+                { "path", path },
+                { "dataDir", DataDir },
+                { "dataDirSource", DataDirSource },
+                { "dataDirFallbackReason", DataDirFallbackReason }
             };
         }
 
@@ -900,6 +929,605 @@ namespace SubVaultSync
             }
         }
 
+        // ------------------------------------------------------------------
+        // Optional local-directory backup transport (host-side files).
+        // Files live under <dir>/subvault/[<vaultKey>/]state.json plus
+        // timestamped copies next to it. Paths are validated as absolute.
+        // ------------------------------------------------------------------
+
+        private static string LocalDirRoot(Dictionary<string, object> message)
+        {
+            var config = message.ContainsKey("config") ? message["config"] as Dictionary<string, object> : null;
+            if (config == null) throw new InvalidOperationException("缺少本地目录配置");
+            string raw = config.ContainsKey("dir") ? (Convert.ToString(config["dir"]) ?? "").Trim() : "";
+            if (raw.Length == 0 || raw.Length > 1024 || !Path.IsPathRooted(raw))
+                throw new InvalidOperationException("本地目录必须是绝对路径，例如 D:\\SubVaultBackup");
+            string full;
+            try { full = Path.GetFullPath(raw); } catch (Exception) { throw new InvalidOperationException("本地目录路径无效"); }
+            if (full.Length > 3 && (full.EndsWith("\\") || full.EndsWith("/"))) full = full.TrimEnd('\\', '/');
+            string root = Path.Combine(full, "subvault");
+            string vaultKey = VaultKeyFrom(message);
+            if (!String.IsNullOrEmpty(vaultKey) && vaultKey != "default") root = Path.Combine(root, vaultKey);
+            return root;
+        }
+
+        private static void LocalDirAtomicWrite(string path, string text)
+        {
+            string directory = Path.GetDirectoryName(path);
+            if (!String.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+            string temp = path + ".tmp-" + Guid.NewGuid().ToString("N");
+            File.WriteAllText(temp, text, new UTF8Encoding(false));
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(temp, path);
+            }
+            finally
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+            }
+        }
+
+        private static Dictionary<string, object> LocalDirStatus(Dictionary<string, object> message)
+        {
+            string root = LocalDirRoot(message);
+            try
+            {
+                Directory.CreateDirectory(root);
+                string probe = Path.Combine(root, ".probe-" + Guid.NewGuid().ToString("N"));
+                File.WriteAllText(probe, "ok", new UTF8Encoding(false));
+                File.Delete(probe);
+            }
+            catch (Exception error)
+            {
+                return Error("本地目录不可写：" + error.Message);
+            }
+            string path = Path.Combine(root, "state.json");
+            if (!File.Exists(path))
+                return new Dictionary<string, object> { { "ok", true }, { "exists", false }, { "etag", "" }, { "path", path } };
+            Dictionary<string, object> envelope;
+            try { envelope = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8)); }
+            catch { return Error("本地目录中的 SubVault 备份文件格式不正确"); }
+            if (envelope == null || !envelope.ContainsKey("vault") || envelope["vault"] == null)
+                return Error("本地目录中的 SubVault 备份文件缺少密码库");
+            return new Dictionary<string, object>
+            {
+                { "ok", true }, { "exists", true }, { "notModified", false },
+                { "revision", envelope.ContainsKey("revision") ? envelope["revision"] : 0 },
+                { "updatedAt", envelope.ContainsKey("updatedAt") ? envelope["updatedAt"] : 0 },
+                { "etag", "" }, { "path", path }
+            };
+        }
+
+        private static Dictionary<string, object> LocalDirPull(Dictionary<string, object> message)
+        {
+            string root = LocalDirRoot(message);
+            string path = Path.Combine(root, "state.json");
+            if (!File.Exists(path)) return new Dictionary<string, object> { { "ok", true }, { "exists", false } };
+            Dictionary<string, object> envelope;
+            try { envelope = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8)); }
+            catch { return Error("本地目录中的 SubVault 备份文件格式不正确"); }
+            if (envelope == null || !envelope.ContainsKey("vault") || envelope["vault"] == null)
+                return Error("本地目录中的 SubVault 备份文件缺少密码库");
+            return new Dictionary<string, object>
+            {
+                { "ok", true }, { "exists", true },
+                { "revision", envelope.ContainsKey("revision") ? envelope["revision"] : 0 },
+                { "updatedAt", envelope.ContainsKey("updatedAt") ? envelope["updatedAt"] : 0 },
+                { "vault", envelope["vault"] },
+                { "settings", envelope.ContainsKey("settings") ? envelope["settings"] : null },
+                { "ignores", envelope.ContainsKey("ignores") ? envelope["ignores"] : new object[0] },
+                { "etag", "" }, { "path", path }
+            };
+        }
+
+        private static Dictionary<string, object> LocalDirPush(Dictionary<string, object> message)
+        {
+            string root = LocalDirRoot(message);
+            if (!message.ContainsKey("vault") || message["vault"] == null) return Error("缺少加密密码库数据");
+            long baseRevision = message.ContainsKey("baseRevision") ? Convert.ToInt64(message["baseRevision"]) : 0;
+            string path = Path.Combine(root, "state.json");
+            long existingRevision = -1;
+            if (File.Exists(path))
+            {
+                try
+                {
+                    var existing = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8));
+                    existingRevision = existing != null && existing.ContainsKey("revision") ? Convert.ToInt64(existing["revision"]) : 0;
+                }
+                catch { existingRevision = 0; }
+            }
+            if (existingRevision >= 0 && existingRevision != baseRevision)
+                return new Dictionary<string, object>
+                {
+                    { "ok", false }, { "conflict", true }, { "error", "本地目录中的备份已被其他进程更新，请先恢复或确认后重试" }
+                };
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var envelope = new Dictionary<string, object>
+            {
+                { "revision", baseRevision + 1 }, { "updatedAt", now },
+                { "vault", message["vault"] },
+                { "settings", message.ContainsKey("settings") ? message["settings"] : null },
+                { "ignores", message.ContainsKey("ignores") ? message["ignores"] : new object[0] }
+            };
+            string text = Json.Serialize(envelope);
+            string backupName = WebDavBackupName(message.ContainsKey("backupName") ? message["backupName"] : null);
+            string archiveError = "";
+            try
+            {
+                LocalDirAtomicWrite(path, text);
+                if (backupName.Length > 0) LocalDirAtomicWrite(Path.Combine(root, backupName), text);
+            }
+            catch (Exception error)
+            {
+                return Error("写入本地目录失败：" + error.Message);
+            }
+            return new Dictionary<string, object>
+            {
+                { "ok", true }, { "revision", baseRevision + 1 }, { "updatedAt", now },
+                { "etag", "" }, { "name", backupName }, { "archiveError", archiveError }
+            };
+        }
+
+        private static List<Dictionary<string, object>> LocalDirListArchives(string root)
+        {
+            var archives = new List<Dictionary<string, object>>();
+            if (!Directory.Exists(root)) return archives;
+            foreach (string file in Directory.GetFiles(root, "subvault-*.json"))
+            {
+                string name = Path.GetFileName(file);
+                if (!BackupNamePattern.IsMatch(name)) continue;
+                var info = new FileInfo(file);
+                archives.Add(new Dictionary<string, object>
+                {
+                    { "name", name }, { "modified", new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeMilliseconds() },
+                    { "size", info.Length }
+                });
+            }
+            archives.Sort((a, b) =>
+            {
+                long left = Convert.ToInt64(a["modified"]);
+                long right = Convert.ToInt64(b["modified"]);
+                if (left != right) return right.CompareTo(left);
+                return String.CompareOrdinal(Convert.ToString(b["name"]), Convert.ToString(a["name"]));
+            });
+            return archives;
+        }
+
+        private static Dictionary<string, object> LocalDirHistory(Dictionary<string, object> message)
+        {
+            string root = LocalDirRoot(message);
+            var archives = LocalDirListArchives(root);
+            return new Dictionary<string, object> { { "ok", true }, { "archives", archives }, { "count", archives.Count } };
+        }
+
+        private static Dictionary<string, object> LocalDirPrune(Dictionary<string, object> message)
+        {
+            string root = LocalDirRoot(message);
+            int keep = message.ContainsKey("keep") ? Math.Max(0, Convert.ToInt32(message["keep"])) : 0;
+            int olderThanDays = message.ContainsKey("olderThanDays")
+                ? Math.Max(0, Convert.ToInt32(message["olderThanDays"]))
+                : 0;
+            if (keep == 0 && olderThanDays == 0)
+                return new Dictionary<string, object>
+                {
+                    { "ok", true }, { "deleted", new object[0] }, { "failures", new object[0] },
+                    { "skipped", "未配置保留数量或过期天数" }
+                };
+            var archives = LocalDirListArchives(root);
+            long cutoff = olderThanDays > 0
+                ? DateTimeOffset.UtcNow.AddDays(-olderThanDays).ToUnixTimeMilliseconds()
+                : 0;
+            var deleted = new List<object>();
+            var failures = new List<object>();
+            for (int index = 0; index < archives.Count; index += 1)
+            {
+                var archive = archives[index];
+                long modified = Convert.ToInt64(archive["modified"]);
+                bool drop = keep > 0 && index >= keep;
+                if (cutoff > 0 && modified > 0 && modified < cutoff) drop = true;
+                if (!drop) continue;
+                string name = Convert.ToString(archive["name"]);
+                try
+                {
+                    File.Delete(Path.Combine(root, name));
+                    deleted.Add(name);
+                }
+                catch (Exception error)
+                {
+                    failures.Add(name + "：" + error.Message);
+                }
+            }
+            return new Dictionary<string, object>
+            {
+                { "ok", true }, { "deleted", deleted }, { "failures", failures },
+                { "remaining", archives.Count - deleted.Count }, { "keep", keep }, { "olderThanDays", olderThanDays }
+            };
+        }
+
+        // ------------------------------------------------------------------
+        // Optional S3-compatible object storage transport (AWS SigV4, path or
+        // virtual-hosted style). Credentials arrive per command only.
+        // ------------------------------------------------------------------
+
+        private sealed class S3Settings
+        {
+            public string Endpoint = "";
+            public string Region = "us-east-1";
+            public string Bucket = "";
+            public string Prefix = "subvault";
+            public string AccessKey = "";
+            public string SecretKey = "";
+            public bool PathStyle = true;
+        }
+
+        private static S3Settings S3ConfigFrom(Dictionary<string, object> message)
+        {
+            var config = message.ContainsKey("config") ? message["config"] as Dictionary<string, object> : null;
+            if (config == null) throw new InvalidOperationException("缺少 S3 配置");
+            var settings = new S3Settings();
+            settings.Endpoint = (Convert.ToString(config.ContainsKey("endpoint") ? config["endpoint"] : "") ?? "").Trim().TrimEnd('/');
+            Uri uri;
+            if (settings.Endpoint.Length == 0 || !Uri.TryCreate(settings.Endpoint, UriKind.Absolute, out uri)
+                || (uri.Scheme != "https" && !(uri.Scheme == "http" && uri.IsLoopback)))
+                throw new InvalidOperationException("S3 服务地址必须使用 HTTPS（本机测试可用 http://127.0.0.1）");
+            settings.Region = (Convert.ToString(config.ContainsKey("region") ? config["region"] : "") ?? "").Trim();
+            if (settings.Region.Length == 0) settings.Region = "us-east-1";
+            settings.Bucket = (Convert.ToString(config.ContainsKey("bucket") ? config["bucket"] : "") ?? "").Trim();
+            if (settings.Bucket.Length == 0 || settings.Bucket.Length > 128 || settings.Bucket.IndexOf('/') >= 0)
+                throw new InvalidOperationException("请填写有效的 S3 存储桶名称");
+            settings.Prefix = (Convert.ToString(config.ContainsKey("prefix") ? config["prefix"] : "") ?? "").Trim().Trim('/');
+            if (settings.Prefix.Length == 0) settings.Prefix = "subvault";
+            settings.AccessKey = (Convert.ToString(config.ContainsKey("accessKey") ? config["accessKey"] : "") ?? "").Trim();
+            settings.SecretKey = Convert.ToString(config.ContainsKey("secretKey") ? config["secretKey"] : "") ?? "";
+            if (settings.AccessKey.Length == 0 || settings.SecretKey.Length == 0)
+                throw new InvalidOperationException("请填写 S3 Access Key 与 Secret Key");
+            if (config.ContainsKey("pathStyle"))
+            {
+                object value = config["pathStyle"];
+                if (value is bool) settings.PathStyle = (bool)value;
+            }
+            return settings;
+        }
+
+        private static string S3DirKey(S3Settings settings, Dictionary<string, object> message)
+        {
+            string prefix = settings.Prefix;
+            string vaultKey = VaultKeyFrom(message);
+            if (!String.IsNullOrEmpty(vaultKey) && vaultKey != "default") prefix += "/" + vaultKey;
+            return prefix;
+        }
+
+        private static string UriEncode(string value, bool encodeSlash)
+        {
+            var builder = new StringBuilder();
+            foreach (byte b in Encoding.UTF8.GetBytes(value ?? ""))
+            {
+                char ch = (char)b;
+                bool unreserved = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+                    || ch == '-' || ch == '_' || ch == '.' || ch == '~';
+                if (unreserved) builder.Append(ch);
+                else if (ch == '/' && !encodeSlash) builder.Append('/');
+                else builder.Append('%').Append(b.ToString("X2"));
+            }
+            return builder.ToString();
+        }
+
+        private static string Sha256Hex(byte[] data)
+        {
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(data ?? new byte[0]);
+                var builder = new StringBuilder();
+                foreach (byte b in hash) builder.Append(b.ToString("x2"));
+                return builder.ToString();
+            }
+        }
+
+        private static byte[] HmacSha256(byte[] key, string text)
+        {
+            using (var hmac = new HMACSHA256(key)) return hmac.ComputeHash(Encoding.UTF8.GetBytes(text));
+        }
+
+        private static string HmacSha256Hex(byte[] key, string text)
+        {
+            byte[] hash = HmacSha256(key, text);
+            var builder = new StringBuilder();
+            foreach (byte b in hash) builder.Append(b.ToString("x2"));
+            return builder.ToString();
+        }
+
+        private static WebDavResult S3Request(S3Settings settings, string method, string key, Dictionary<string, string> query, byte[] body, Dictionary<string, string> extraHeaders)
+        {
+            var endpoint = new Uri(settings.Endpoint);
+            string hostHeader = endpoint.IsDefaultPort ? endpoint.Host : endpoint.Host + ":" + endpoint.Port;
+            string canonicalUri;
+            if (key == null)
+            {
+                canonicalUri = settings.PathStyle ? "/" + UriEncode(settings.Bucket, true) : "/";
+            }
+            else
+            {
+                canonicalUri = settings.PathStyle
+                    ? "/" + UriEncode(settings.Bucket, true) + "/" + UriEncode(key, false)
+                    : "/" + UriEncode(key, false);
+            }
+            if (!settings.PathStyle) hostHeader = settings.Bucket + "." + hostHeader;
+            string canonicalQuery = "";
+            if (query != null && query.Count > 0)
+            {
+                var keys = new List<string>(query.Keys);
+                keys.Sort(StringComparer.Ordinal);
+                var parts = new List<string>();
+                foreach (string name in keys) parts.Add(UriEncode(name, true) + "=" + UriEncode(query[name], true));
+                canonicalQuery = String.Join("&", parts.ToArray());
+            }
+            string amzDate = DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
+            string dateStamp = amzDate.Substring(0, 8);
+            string payloadHash = Sha256Hex(body ?? new byte[0]);
+            string canonicalHeaders = "host:" + hostHeader + "\n"
+                + "x-amz-content-sha256:" + payloadHash + "\n"
+                + "x-amz-date:" + amzDate + "\n";
+            string signedHeaders = "host;x-amz-content-sha256;x-amz-date";
+            string canonicalRequest = method + "\n" + canonicalUri + "\n" + canonicalQuery + "\n"
+                + canonicalHeaders + "\n" + signedHeaders + "\n" + payloadHash;
+            string scope = dateStamp + "/" + settings.Region + "/s3/aws4_request";
+            string stringToSign = "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n"
+                + Sha256Hex(Encoding.UTF8.GetBytes(canonicalRequest));
+            byte[] kDate = HmacSha256(Encoding.UTF8.GetBytes("AWS4" + settings.SecretKey), dateStamp);
+            byte[] kRegion = HmacSha256(kDate, settings.Region);
+            byte[] kService = HmacSha256(kRegion, "s3");
+            byte[] kSigning = HmacSha256(kService, "aws4_request");
+            string signature = HmacSha256Hex(kSigning, stringToSign);
+            string authorization = "AWS4-HMAC-SHA256 Credential=" + settings.AccessKey + "/" + scope
+                + ", SignedHeaders=" + signedHeaders + ", Signature=" + signature;
+            string url = endpoint.Scheme + "://" + hostHeader + canonicalUri + (canonicalQuery.Length > 0 ? "?" + canonicalQuery : "");
+            var request = (HttpWebRequest)WebRequest.Create(url);
+            request.Method = method;
+            request.Timeout = 20000;
+            request.ReadWriteTimeout = 20000;
+            request.AllowAutoRedirect = false;
+            request.UserAgent = "SubVaultSync/1.2";
+            request.Proxy = null;
+            request.Headers["Authorization"] = authorization;
+            request.Headers["x-amz-content-sha256"] = payloadHash;
+            request.Headers["x-amz-date"] = amzDate;
+            if (extraHeaders != null)
+            {
+                foreach (var pair in extraHeaders) request.Headers[pair.Key] = pair.Value;
+            }
+            if (body != null && body.Length > 0)
+            {
+                request.ContentType = "application/json";
+                request.ContentLength = body.Length;
+                using (var stream = request.GetRequestStream()) stream.Write(body, 0, body.Length);
+            }
+            else if (method == "PUT" || method == "POST")
+            {
+                request.ContentLength = 0;
+            }
+            try
+            {
+                using (var response = (HttpWebResponse)request.GetResponse()) return ReadWebDavResponse(response);
+            }
+            catch (WebException error)
+            {
+                var response = error.Response as HttpWebResponse;
+                if (response == null) throw new InvalidOperationException("S3 请求失败：" + error.Message);
+                using (response) return ReadWebDavResponse(response);
+            }
+        }
+
+        private static string S3Failure(WebDavResult result)
+        {
+            string snippet = result.Body.Length > 0 ? Encoding.UTF8.GetString(result.Body).Trim() : "";
+            if (snippet.Length > 200) snippet = snippet.Substring(0, 200);
+            if (result.Status == 401 || result.Status == 403)
+                return "S3 认证失败或无权访问（HTTP " + result.Status + "）";
+            if (result.Status == 404 && snippet.IndexOf("NoSuchBucket", StringComparison.Ordinal) >= 0)
+                return "S3 存储桶不存在：" + snippet;
+            return snippet.Length > 0 ? "S3 返回 HTTP " + result.Status + "：" + snippet : "S3 返回 HTTP " + result.Status;
+        }
+
+        private static Dictionary<string, object> S3Status(Dictionary<string, object> message)
+        {
+            S3Settings settings = S3ConfigFrom(message);
+            string key = S3DirKey(settings, message) + "/state.json";
+            var result = S3Request(settings, "GET", key, null, null, null);
+            if (result.Status == 404)
+            {
+                string snippet = result.Body.Length > 0 ? Encoding.UTF8.GetString(result.Body) : "";
+                if (snippet.IndexOf("NoSuchBucket", StringComparison.Ordinal) >= 0) return Error(S3Failure(result));
+                return new Dictionary<string, object> { { "ok", true }, { "exists", false }, { "etag", "" }, { "path", key } };
+            }
+            if (result.Status != 200) return Error(S3Failure(result));
+            var envelope = ParseWebDavEnvelope(result.Body);
+            return new Dictionary<string, object>
+            {
+                { "ok", true }, { "exists", true }, { "notModified", false },
+                { "revision", envelope.ContainsKey("revision") ? envelope["revision"] : 0 },
+                { "updatedAt", envelope.ContainsKey("updatedAt") ? envelope["updatedAt"] : 0 },
+                { "etag", result.ETag }, { "path", key }
+            };
+        }
+
+        private static Dictionary<string, object> S3Pull(Dictionary<string, object> message)
+        {
+            S3Settings settings = S3ConfigFrom(message);
+            string key = S3DirKey(settings, message) + "/state.json";
+            var result = S3Request(settings, "GET", key, null, null, null);
+            if (result.Status == 404)
+            {
+                string snippet = result.Body.Length > 0 ? Encoding.UTF8.GetString(result.Body) : "";
+                if (snippet.IndexOf("NoSuchBucket", StringComparison.Ordinal) >= 0) return Error(S3Failure(result));
+                return new Dictionary<string, object> { { "ok", true }, { "exists", false } };
+            }
+            if (result.Status != 200) return Error(S3Failure(result));
+            var envelope = ParseWebDavEnvelope(result.Body);
+            return new Dictionary<string, object>
+            {
+                { "ok", true }, { "exists", true },
+                { "revision", envelope.ContainsKey("revision") ? envelope["revision"] : 0 },
+                { "updatedAt", envelope.ContainsKey("updatedAt") ? envelope["updatedAt"] : 0 },
+                { "vault", envelope.ContainsKey("vault") ? envelope["vault"] : null },
+                { "settings", envelope.ContainsKey("settings") ? envelope["settings"] : null },
+                { "ignores", envelope.ContainsKey("ignores") ? envelope["ignores"] : new object[0] },
+                { "etag", result.ETag }, { "path", key }
+            };
+        }
+
+        private static Dictionary<string, object> S3Push(Dictionary<string, object> message)
+        {
+            S3Settings settings = S3ConfigFrom(message);
+            if (!message.ContainsKey("vault") || message["vault"] == null) return Error("缺少加密密码库数据");
+            string dir = S3DirKey(settings, message);
+            string key = dir + "/state.json";
+            long baseRevision = message.ContainsKey("baseRevision") ? Convert.ToInt64(message["baseRevision"]) : 0;
+            var existing = S3Request(settings, "GET", key, null, null, null);
+            bool exists = existing.Status == 200;
+            if (!exists && existing.Status != 404) return Error(S3Failure(existing));
+            long currentRevision = 0;
+            if (exists)
+            {
+                try
+                {
+                    var current = ParseWebDavEnvelope(existing.Body);
+                    currentRevision = current.ContainsKey("revision") ? Convert.ToInt64(current["revision"]) : 0;
+                }
+                catch { currentRevision = 0; }
+                if (currentRevision != baseRevision)
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", false }, { "conflict", true }, { "error", "S3 上的备份已被其他设备更新，请先恢复或确认后重试" }
+                    };
+            }
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var envelope = new Dictionary<string, object>
+            {
+                { "revision", baseRevision + 1 }, { "updatedAt", now },
+                { "vault", message["vault"] },
+                { "settings", message.ContainsKey("settings") ? message["settings"] : null },
+                { "ignores", message.ContainsKey("ignores") ? message["ignores"] : new object[0] }
+            };
+            byte[] body = Encoding.UTF8.GetBytes(Json.Serialize(envelope));
+            var headers = new Dictionary<string, string>();
+            if (exists && !String.IsNullOrEmpty(existing.ETag)) headers["If-Match"] = existing.ETag;
+            else if (!exists) headers["If-None-Match"] = "*";
+            var result = S3Request(settings, "PUT", key, null, body, headers);
+            if (result.Status == 412 || result.Status == 409)
+                return new Dictionary<string, object> { { "ok", false }, { "conflict", true }, { "status", result.Status } };
+            if (result.Status != 200 && result.Status != 201 && result.Status != 204)
+                return Error(S3Failure(result));
+            string backupName = WebDavBackupName(message.ContainsKey("backupName") ? message["backupName"] : null);
+            string archiveError = "";
+            if (backupName.Length > 0)
+            {
+                var archive = S3Request(settings, "PUT", dir + "/" + backupName, null, body, null);
+                if (archive.Status != 200 && archive.Status != 201 && archive.Status != 204)
+                    archiveError = "历史备份副本写入失败（HTTP " + archive.Status + "）";
+            }
+            return new Dictionary<string, object>
+            {
+                { "ok", true }, { "revision", baseRevision + 1 }, { "updatedAt", now },
+                { "etag", result.ETag }, { "name", backupName }, { "archiveError", archiveError }
+            };
+        }
+
+        private static List<Dictionary<string, object>> S3ListArchives(S3Settings settings, string dir)
+        {
+            var archives = new List<Dictionary<string, object>>();
+            string prefix = dir + "/";
+            string continuation = "";
+            for (int page = 0; page < 50; page += 1)
+            {
+                var query = new Dictionary<string, string>();
+                query["list-type"] = "2";
+                query["prefix"] = prefix;
+                if (continuation.Length > 0) query["continuation-token"] = continuation;
+                var result = S3Request(settings, "GET", null, query, null, null);
+                if (result.Status != 200) throw new InvalidOperationException(S3Failure(result));
+                string xml = Encoding.UTF8.GetString(result.Body);
+                foreach (Match match in Regex.Matches(xml, "<Contents>(.*?)</Contents>", RegexOptions.Singleline))
+                {
+                    string block = match.Groups[1].Value;
+                    string objectKey = XmlTagText(block, "Key");
+                    string name = objectKey;
+                    int slash = name.LastIndexOf('/');
+                    if (slash >= 0) name = name.Substring(slash + 1);
+                    if (!BackupNamePattern.IsMatch(name)) continue;
+                    long modified = ParseDavModified(XmlTagText(block, "LastModified"));
+                    long size = 0;
+                    long.TryParse(XmlTagText(block, "Size"), out size);
+                    archives.Add(new Dictionary<string, object>
+                    {
+                        { "name", name }, { "key", objectKey }, { "modified", modified }, { "size", size }
+                    });
+                }
+                string truncated = XmlTagText(xml, "IsTruncated");
+                string next = XmlTagText(xml, "NextContinuationToken");
+                if (truncated != "true" || next.Length == 0) break;
+                continuation = next;
+            }
+            archives.Sort((a, b) =>
+            {
+                long left = Convert.ToInt64(a["modified"]);
+                long right = Convert.ToInt64(b["modified"]);
+                if (left != right) return right.CompareTo(left);
+                return String.CompareOrdinal(Convert.ToString(b["name"]), Convert.ToString(a["name"]));
+            });
+            return archives;
+        }
+
+        private static Dictionary<string, object> S3History(Dictionary<string, object> message)
+        {
+            S3Settings settings = S3ConfigFrom(message);
+            var archives = S3ListArchives(settings, S3DirKey(settings, message));
+            return new Dictionary<string, object> { { "ok", true }, { "archives", archives }, { "count", archives.Count } };
+        }
+
+        private static Dictionary<string, object> S3Prune(Dictionary<string, object> message)
+        {
+            S3Settings settings = S3ConfigFrom(message);
+            int keep = message.ContainsKey("keep") ? Math.Max(0, Convert.ToInt32(message["keep"])) : 0;
+            int olderThanDays = message.ContainsKey("olderThanDays")
+                ? Math.Max(0, Convert.ToInt32(message["olderThanDays"]))
+                : 0;
+            if (keep == 0 && olderThanDays == 0)
+                return new Dictionary<string, object>
+                {
+                    { "ok", true }, { "deleted", new object[0] }, { "failures", new object[0] },
+                    { "skipped", "未配置保留数量或过期天数" }
+                };
+            var archives = S3ListArchives(settings, S3DirKey(settings, message));
+            long cutoff = olderThanDays > 0
+                ? DateTimeOffset.UtcNow.AddDays(-olderThanDays).ToUnixTimeMilliseconds()
+                : 0;
+            var deleted = new List<object>();
+            var failures = new List<object>();
+            for (int index = 0; index < archives.Count; index += 1)
+            {
+                var archive = archives[index];
+                long modified = Convert.ToInt64(archive["modified"]);
+                bool drop = keep > 0 && index >= keep;
+                if (cutoff > 0 && modified > 0 && modified < cutoff) drop = true;
+                if (!drop) continue;
+                string name = Convert.ToString(archive["name"]);
+                string objectKey = Convert.ToString(archive["key"]);
+                var result = S3Request(settings, "DELETE", objectKey, null, null, null);
+                if (result.Status == 200 || result.Status == 204 || result.Status == 404)
+                {
+                    deleted.Add(name);
+                    continue;
+                }
+                failures.Add(name + "：HTTP " + result.Status);
+            }
+            return new Dictionary<string, object>
+            {
+                { "ok", true }, { "deleted", deleted }, { "failures", failures },
+                { "remaining", archives.Count - deleted.Count }, { "keep", keep }, { "olderThanDays", olderThanDays }
+            };
+        }
+
         private static Dictionary<string, object> Handle(Dictionary<string, object> message)
         {
             string type = message.ContainsKey("type") ? Convert.ToString(message["type"]) : "";
@@ -914,6 +1542,16 @@ namespace SubVaultSync
                 case "webdav-push": return WebDavPush(message);
                 case "webdav-history": return WebDavHistory(message);
                 case "webdav-prune": return WebDavPrune(message);
+                case "localdir-status": return LocalDirStatus(message);
+                case "localdir-pull": return LocalDirPull(message);
+                case "localdir-push": return LocalDirPush(message);
+                case "localdir-history": return LocalDirHistory(message);
+                case "localdir-prune": return LocalDirPrune(message);
+                case "s3-status": return S3Status(message);
+                case "s3-pull": return S3Pull(message);
+                case "s3-push": return S3Push(message);
+                case "s3-history": return S3History(message);
+                case "s3-prune": return S3Prune(message);
                 case "device-status": return DeviceStatus(message);
                 case "device-protect": return DeviceProtect(message);
                 case "device-unlock": return DeviceUnlock(message);

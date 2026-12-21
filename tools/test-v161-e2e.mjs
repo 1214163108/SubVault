@@ -35,6 +35,18 @@ await send('SV_SET_SETTINGS', {
 });
 await page.reload();
 await page.click('[data-section="transfer"]');
+// The KDBX vendor bundles are injected on first use; load them for the fixture builder.
+await page.evaluate(async () => {
+  for (const src of ['../vendor/kdbxweb-shim.js', '../vendor/kdbxweb.min.js']) {
+    await new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = src;
+      script.onload = resolve;
+      script.onerror = reject;
+      document.head.appendChild(script);
+    });
+  }
+});
 
 const result = {};
 const errors = [];

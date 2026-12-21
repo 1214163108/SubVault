@@ -50,7 +50,8 @@ try {
   await page.waitForTimeout(1200);
   await page.evaluate(() => { const shield = document.getElementById('privacyShield'); if (shield) shield.hidden = true; });
 
-  await page.click('[data-section="security"]');
+  await page.click('[data-section="fill"]');
+await page.click('#section-fill .subtab[data-tab="generator"]');
   await page.waitForTimeout(500);
   await page.evaluate(() => {
     const card = document.getElementById('generatorCard');

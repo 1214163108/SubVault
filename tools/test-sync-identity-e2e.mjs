@@ -55,6 +55,15 @@ async function openExtension(profile) {
 
 const send = (page, message) => page.evaluate((m) => chrome.runtime.sendMessage(m), message);
 
+// Chromium reports the offscreen test window as idle, which would lock the
+// vault mid-test; sync assertions need an unlocked session.
+async function relaxLocks(page) {
+  await send(page, {
+    type: 'SV_SET_SETTINGS',
+    settings: { lockOnSystemLock: false, lockOnSystemIdle: false, autoLockMinutes: 0 },
+  });
+}
+
 const checks = {};
 let a = null;
 let b = null;
@@ -63,6 +72,7 @@ try {
   a = await openExtension(path.join(root, '.tmp-host', 'identity-profile-a'));
   const setupA = await send(a.page, { type: 'SV_SETUP', password: PASSWORD_A });
   if (!setupA?.ok) throw new Error(`A setup: ${setupA?.error}`);
+  await relaxLocks(a.page);
   await send(a.page, {
     type: 'SV_ADD_ENTRY',
     entry: { host: 'example.com', title: 'A account', username: 'alice', password: 'alpha-secret' },
@@ -80,6 +90,7 @@ try {
   b = await openExtension(path.join(root, '.tmp-host', 'identity-profile-b'));
   const setupB = await send(b.page, { type: 'SV_SETUP', password: PASSWORD_B });
   if (!setupB?.ok) throw new Error(`B setup: ${setupB?.error}`);
+  await relaxLocks(b.page);
   await send(b.page, {
     type: 'SV_ADD_ENTRY',
     entry: { host: 'example.org', title: 'B account', username: 'bob', password: 'beta-secret' },

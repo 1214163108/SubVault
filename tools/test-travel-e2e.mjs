@@ -80,7 +80,8 @@ try {
   result.hiddenListIncludesVisible = hidden.listIds.includes(visible.id);
 
   await options.reload();
-  await options.locator('[data-section="share"]').click();
+  await options.locator('[data-section="transfer"]').click();
+  await options.locator('#section-transfer .subtab[data-tab="travel"]').click();
   await options.locator('#travelCard').waitFor({ state: 'visible' });
   await options.waitForTimeout(500);
   result.ui = {

@@ -50,7 +50,7 @@ const result = await setup.evaluate(async () => {
 });
 await setup.reload();
 await setup.waitForTimeout(800);
-await setup.click('[data-section="general"]');
+await setup.click('[data-section="preferences"]');
 await setup.waitForTimeout(400);
 const appearance = await setup.evaluate(() => {
   const card = document.querySelector('.card');

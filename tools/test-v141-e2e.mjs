@@ -148,7 +148,7 @@ try {
 
   // 3. Popup inline quick generator produces a usable password.
   const popup = await context.newPage();
-  await popup.goto(`chrome-extension://${extensionId}/src/popup/popup.html`);
+  await popup.goto(`chrome-extension://${extensionId}/src/popup/popup.html#tools`);
   await popup.bringToFront();
   await popup.waitForTimeout(700);
   const popupShield = popup.locator('#privacyShield');
@@ -158,13 +158,20 @@ try {
   const output = ((await popup.locator('#quickGenOutput').textContent()) || '').trim();
   await popup.locator('#quickGenCopy').click();
   await popup.waitForTimeout(300);
+  await popup.locator('.popup-tab[data-popup-tab="site"]').click();
   await popup.locator('#addBtn').click();
   await popup.locator('#entryDialog').waitFor({ state: 'visible', timeout: 5000 });
+  await popup.waitForTimeout(100);
   await popup.locator('#entryPassword').fill(output);
+  const entryPasswordSettled = await popup
+    .waitForFunction((expected) => document.getElementById('entryPassword')?.value === expected, output, { timeout: 2500 })
+    .then(() => true)
+    .catch(() => false);
   const entryPassword = await popup.locator('#entryPassword').inputValue();
   result.popupGenerator = {
     outputLength: output.length,
     outputMatchesEntry: output.length > 0 && output === entryPassword,
+    entryPasswordSettled,
   };
   await popup.locator('#entryDialog').evaluate((el) => el.close?.());
   await popup.close();

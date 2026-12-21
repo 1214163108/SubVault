@@ -110,7 +110,8 @@ checks.trashRowsAfterEmpty = await options.locator('.trash-row').count();
 await options.locator('#trashClose').click();
 await options.locator('#trashDialog').waitFor({ state: 'hidden', timeout: 3000 });
 
-await options.locator('[data-section="security"]').click();
+await options.locator('[data-section="fill"]').click();
+await options.locator('#section-fill .subtab[data-tab="generator"]').click();
 await options.waitForTimeout(300);
 await options.locator('#genLengthInput').fill('12');
 await options.locator('#genSymbols').uncheck();
@@ -118,7 +119,8 @@ await options.locator('#genDigits').uncheck();
 await options.locator('#generatorPreviewBtn').click();
 const preview = await options.locator('#genPreview').innerText();
 checks.generatorPreview = { length: preview.length, hasSymbol: /[^A-Za-z]/.test(preview) };
-await options.locator('[data-section="share"]').click();
+await options.locator('[data-section="transfer"]').click();
+await options.locator('#section-transfer .subtab[data-tab="share"]').click();
 await options.waitForTimeout(250);
 await options.locator('#shareGenerate').click();
 const generated = await options.locator('#sharePassword').inputValue();
@@ -139,7 +141,7 @@ checks.siteOtp = {
 };
 
 const popup = await context.newPage();
-await popup.goto(`chrome-extension://${id}/src/popup/popup.html`);
+await popup.goto(`chrome-extension://${id}/src/popup/popup.html#tools`);
 await popup.waitForTimeout(1200);
 const q1 = await popup.locator('#quickGenOutput').innerText();
 await popup.locator('#quickGenRefresh').click();

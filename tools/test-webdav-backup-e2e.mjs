@@ -125,6 +125,7 @@ try {
   results.beforeRestore = before.entries?.map((entry) => entry.username).sort();
 
   await app.page.evaluate(() => document.querySelector('[data-section="sync"]')?.click());
+await app.page.click('#section-sync .subtab[data-tab="webdav"]');
   await app.page.waitForTimeout(500);
   results.sectionDebug = await app.page.evaluate(() => ({
     active: document.querySelector('.section.active')?.id || '',
@@ -151,6 +152,22 @@ try {
   results.unlockAfterRestore = unlock?.ok;
   const after = await send(app.page, 'SV_LIST_ENTRIES');
   results.afterRestore = after.entries?.map((entry) => entry.username).sort();
+  // The restore replaced the local vault, so the sync host still holds the
+  // pre-restore copy. That must surface as a conflict instead of being pulled
+  // back over the restored vault.
+  const syncAfter = await send(app.page, 'SV_SYNC_STATUS');
+  results.conflictAfterRestore = Boolean(syncAfter?.conflict);
+  results.conflictMessage = syncAfter?.conflict?.message || '';
+  results.conflictUi = await app.page.evaluate(() => {
+    const box = document.getElementById('syncConflictBox');
+    return {
+      visible: box ? !box.hidden : false,
+      text: document.getElementById('syncConflictText')?.textContent?.trim() || '',
+    };
+  });
+  await app.page.waitForTimeout(1500);
+  const afterWait = await send(app.page, 'SV_LIST_ENTRIES');
+  results.afterRestoreSettled = afterWait.entries?.map((entry) => entry.username).sort();
   results.backupStatus = await send(app.page, 'SV_WEBDAV_BACKUP_STATUS');
   results.statusName = results.backupStatus?.lastName;
   results.requests = requests;
@@ -175,6 +192,11 @@ try {
     && results.unlockAfterRestore === true
     && results.afterRestore?.includes('alice')
     && !results.afterRestore?.includes('bob')
+    && !results.afterRestoreSettled?.includes('bob')
+    && results.conflictAfterRestore === true
+    && /备份恢复密码库/.test(results.conflictMessage)
+    && results.conflictUi?.visible === true
+    && /保留本机版本会覆盖远端/.test(results.conflictUi?.text || '')
     && results.backupStatus?.ok
   );
 } catch (error) {

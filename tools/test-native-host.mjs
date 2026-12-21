@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const dir = fs.mkdtempSync('D:\\DeepSeek\\Chrome\\.tmp-host\\host-');
+const dir = fs.mkdtempSync(path.join(path.resolve(import.meta.dirname, '..'), '.tmp-host', 'host-'));
 const host = path.resolve(import.meta.dirname, '..', 'native-host', 'SubVaultSync.exe');
 const child = spawn(host, [], {
   env: { ...process.env, SUBVAULT_SYNC_DIR: path.join(dir, 'sync') },

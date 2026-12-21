@@ -91,6 +91,7 @@ try {
 
   // --- 1. Export a backup together with a key file -------------------------
   await page.click('[data-section="transfer"]');
+  await page.click('#section-transfer .subtab[data-tab="export"]');
   await page.waitForTimeout(400);
   await page.fill('#exportBackupPassword', 'independent-backup-passphrase');
   await page.check('#exportBackupKeyFile');
@@ -168,7 +169,8 @@ try {
   });
 
   // --- 5. Share export with a key file -----------------------------------
-  await page.click('[data-section="share"]');
+  await page.click('[data-section="transfer"]');
+  await page.click('#section-transfer .subtab[data-tab="share"]');
   await page.waitForTimeout(500);
   await page.fill('#sharePassword', 'share-pass-1234');
   await page.check('#shareExportKeyFile');

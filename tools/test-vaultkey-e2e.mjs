@@ -70,9 +70,24 @@ try {
   await seed.evaluate(() => chrome.runtime.reload()).catch(() => {});
   await new Promise((resolve) => setTimeout(resolve, 1500));
 
-  const options = await context.newPage();
-  await options.goto(`chrome-extension://${extensionId}/src/options/options.html#security`);
-  await options.waitForFunction(() => Boolean(window.chrome?.runtime?.id));
+  // chrome.runtime.reload() tears the extension down for a moment; navigating
+  // too early fails with ERR_BLOCKED_BY_CLIENT (or waits forever), so retry
+  // until the reloaded extension is serving pages again.
+  let options = null;
+  let lastGotoError = null;
+  for (let attempt = 0; attempt < 40 && !options; attempt += 1) {
+    const candidate = await context.newPage();
+    try {
+      await candidate.goto(`chrome-extension://${extensionId}/src/options/options.html#security`, { timeout: 5000 });
+      options = candidate;
+    } catch (error) {
+      lastGotoError = error;
+      await candidate.close().catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
+  if (!options) throw lastGotoError || new Error('扩展重载后无法打开设置页');
+  await options.waitForFunction(() => Boolean(window.chrome?.runtime?.id), null, { timeout: 15000 });
   await options.waitForTimeout(400);
 
   const unlocked = await options.evaluate((password) =>
@@ -100,6 +115,9 @@ try {
   await options.evaluate(() => {
     location.hash = '#security';
   });
+  await options.waitForTimeout(400);
+  // The migration card lives in the 解锁与加密 sub-tab of the security section.
+  await options.click('#section-security .subtab[data-tab="crypto"]');
   await options.waitForTimeout(400);
   result.card = {
     tag: (await options.locator('#migrationTag').textContent().catch(() => ''))?.trim(),

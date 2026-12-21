@@ -65,7 +65,8 @@ try {
   await page.reload();
   await page.waitForTimeout(900);
 
-  await page.click('[data-section="share"]');
+  await page.click('[data-section="transfer"]');
+  await page.click('#section-transfer .subtab[data-tab="share"]');
   await page.waitForSelector('#shareEntryList input[data-share-id]');
   result.checks.rows = await page.locator('#shareEntryList input[data-share-id]').count();
   result.checks.selected = await page.locator('#shareEntryList input[data-share-id]:checked').count();

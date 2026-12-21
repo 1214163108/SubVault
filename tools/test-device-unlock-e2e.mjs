@@ -59,6 +59,7 @@ const enabled = await send({ type: 'SV_DEVICE_ENABLE', credentialId: 'test-devic
 result.enable = enabled;
 result.enabled = enabled.ok === true && enabled.exists === true;
 await options.click('[data-section="security"]');
+await options.click('#section-security .subtab[data-tab="crypto"]');
 await options.waitForTimeout(800);
 result.optionsBindTag = await options.locator('#deviceBindTag').textContent().catch(() => '');
 result.optionsDisableVisible = await options.locator('#deviceDisableBtn').isVisible();
@@ -97,6 +98,7 @@ result.disabled = disabled.ok === true && disabled.exists === false;
 await options.reload();
 await options.waitForSelector('#gate', { state: 'hidden' });
 await options.click('[data-section="security"]');
+await options.click('#section-security .subtab[data-tab="crypto"]');
 await options.waitForTimeout(800);
 result.optionsUnbindTag = await options.locator('#deviceBindTag').textContent().catch(() => '');
 await send({ type: 'SV_LOCK' });

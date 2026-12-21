@@ -22,11 +22,24 @@ let body = Buffer.alloc(0);
 let etag = '"v0"';
 let counter = 0;
 const requests = [];
+const archives = new Map();
 const server = http.createServer((req, res) => {
   requests.push(`${req.method} ${req.url}`);
   const auth = req.headers.authorization || '';
   const expected = `Basic ${Buffer.from(`${davUser}:${davPass}`).toString('base64')}`;
   if (auth !== expected) { res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="subvault"' }); res.end(); return; }
+  const archiveMatch = /^\/dav\/subvault\/([^/]+\.json)$/.exec(req.url);
+  if (archiveMatch && archiveMatch[1] !== 'state.json') {
+    if (req.method !== 'PUT') { res.writeHead(405); res.end(); return; }
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.headers['if-none-match'] === '*' && archives.has(archiveMatch[1])) { res.writeHead(412); res.end(); return; }
+      archives.set(archiveMatch[1], Buffer.concat(chunks));
+      res.writeHead(201); res.end();
+    });
+    return;
+  }
   if (req.url !== '/dav/subvault/state.json' && req.url !== '/dav/subvault') { res.writeHead(404); res.end(); return; }
   if (req.method === 'MKCOL') { collection = true; res.writeHead(201); res.end(); return; }
   if (!collection) { res.writeHead(req.method === 'GET' ? 404 : 409); res.end(); return; }
@@ -70,6 +83,15 @@ async function openExtension(profile) {
   const page = await context.newPage();
   page.on('pageerror', (error) => errors.push(String(error)));
   await page.goto(`chrome-extension://${id}/src/options/options.html`);
+  // Chromium reports the window as blurred in these runs, which raises the
+  // privacy shield over the gate and swallows every click.
+  await page.evaluate(() => {
+    const shield = document.getElementById('privacyShield');
+    if (shield) shield.hidden = true;
+  });
+  // The shield can be raised again by a later window blur while the test is
+  // typing into the gate; keep it out of the way for this headless-window run.
+  await page.addStyleTag({ content: '#privacyShield { display: none !important; }' });
   return { context, page, id };
 }
 const send = (page, type, payload = {}) =>

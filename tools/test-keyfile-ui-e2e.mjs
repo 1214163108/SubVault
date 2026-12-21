@@ -19,6 +19,10 @@ const worker = context.serviceWorkers()[0] || (await context.waitForEvent('servi
 const extensionId = worker.url().split('/')[2];
 const page = await context.newPage();
 await page.goto(`chrome-extension://${extensionId}/src/popup/popup.html`);
+// The privacy shield covers the page when the test browser window loses focus;
+// it is unrelated to the key-file flow under test, so turn it off explicitly.
+await page.evaluate(() => chrome.runtime.sendMessage({ type: 'SV_SET_SETTINGS', settings: { privacyShieldOnBlur: false } }));
+await page.waitForTimeout(300);
 const password = 'SubVault-Test-2026!Qm7#';
 const keyBuffer = Buffer.from('popup-key-file-content');
 const wrongBuffer = Buffer.from('wrong-popup-key-file');

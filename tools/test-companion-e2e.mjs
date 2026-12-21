@@ -19,7 +19,9 @@ fs.writeFileSync(expired, await packContainer({ ...pkg, expiresAt: Date.now() - 
 const legacy = path.join(dir, 'legacy.svshare');
 fs.writeFileSync(legacy, JSON.stringify(pkg));
 
-const browser = await chromium.launch({ headless: true });
+// Use the full Chromium binary (channel 'chromium') so headless mode does not
+// depend on the separately downloaded headless shell.
+const browser = await chromium.launch({ headless: true, channel: 'chromium' });
 const page = await browser.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));

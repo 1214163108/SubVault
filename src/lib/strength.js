@@ -15,9 +15,9 @@ let loading = null;
 
 async function loadEngine() {
   if (engine) return engine;
-  // MV3 service workers forbid dynamic import(); the background script loads
-  // the bundle with a static side-effect import, so it is already on the
-  // global object by the time a password is validated there.
+  // Extension pages (options / popup) load the bundle lazily through this
+  // dynamic import. The MV3 service worker no longer loads zxcvbn at all;
+  // it only runs the cheap checks from lib/master-policy.js.
   const present = globalThis.zxcvbn;
   if (typeof present === 'function') {
     engine = present;

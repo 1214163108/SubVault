@@ -182,7 +182,8 @@ try {
   results.secondCollided = results.secondName === results.firstArchiveName;
   results.secondBranchOk = results.secondCollided
     ? /历史备份副本写入失败/.test(results.secondArchiveError) && results.secondArchiveCount === 2
-    : results.secondArchiveError === '' && results.secondArchiveCount === 3;
+    : results.secondArchiveError === '' && results.secondArchiveCount === 2
+      && results.secondName !== results.firstArchiveName && archives.has(results.secondName);
 
   results.history = await send(app.page, 'SV_WEBDAV_HISTORY');
   results.historyNames = (results.history?.archives || []).map((item) => item.name);
@@ -213,6 +214,7 @@ try {
 
   // UI wiring.
   await app.page.evaluate(() => document.querySelector('[data-section="sync"]')?.click());
+  await app.page.click('#section-sync .subtab[data-tab="webdav"]');
   await app.page.waitForSelector('#webdavCard', { state: 'attached', timeout: 10000 });
   await app.page.evaluate(() => { const shield = document.getElementById('privacyShield'); if (shield) shield.hidden = true; });
   await app.page.waitForTimeout(400);

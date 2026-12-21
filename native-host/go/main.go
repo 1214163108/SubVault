@@ -42,6 +42,9 @@ var (
 	stateMu    sync.Mutex
 	lastSeen   int64 = -1
 	lastSeenMu sync.Mutex
+
+	dataDirSource         = "unknown"
+	dataDirFallbackReason string
 )
 
 func main() {
@@ -57,32 +60,55 @@ func main() {
 
 func resolveDataDir() string {
 	if custom := os.Getenv("SUBVAULT_SYNC_DIR"); custom != "" {
+		dataDirSource = "env"
+		dataDirFallbackReason = ""
 		return custom
 	}
 	// The vault must not live next to the host binary: reinstalling or moving
 	// the host would look like "vault disappeared" and the other browser would
 	// fail to decrypt whatever replaced it. Keep it in a stable per-user folder
 	// and migrate any older exe-adjacent state once.
+	var stableErr string
 	if config := stableBaseDir(); config != "" {
 		stable := filepath.Join(config, "SubVaultSync")
-		if err := os.MkdirAll(stable, 0o755); err == nil {
-			probe := filepath.Join(stable, ".write-test")
-			if err := os.WriteFile(probe, []byte("ok"), 0o644); err == nil {
-				_ = os.Remove(probe)
-				migrateLegacyData(stable)
-				return stable
-			}
+		if err := prepareDir(stable); err == nil {
+			dataDirSource = "user"
+			dataDirFallbackReason = ""
+			migrateLegacyData(stable)
+			return stable
+		} else {
+			stableErr = err.Error()
 		}
+	} else {
+		stableErr = "no per-user config folder"
 	}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
-		probe := filepath.Join(dir, ".write-test")
-		if err := os.WriteFile(probe, []byte("ok"), 0o644); err == nil {
-			_ = os.Remove(probe)
+		if err := prepareDir(dir); err == nil {
+			dataDirSource = "exe"
+			dataDirFallbackReason = stableErr
 			return filepath.Join(dir, "data")
+		} else {
+			stableErr = stableErr + " / " + err.Error()
 		}
 	}
+	dataDirSource = "temp"
+	dataDirFallbackReason = stableErr
 	return filepath.Join(os.TempDir(), "SubVaultSync")
+}
+
+// prepareDir creates the folder and proves it is writable with a throwaway
+// file, returning the failure reason instead of panicking so the caller can
+// report which location failed.
+func prepareDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	probe := filepath.Join(dir, ".write-test-"+strconv.FormatInt(time.Now().UnixNano(), 36))
+	if err := os.WriteFile(probe, []byte("ok"), 0o644); err != nil {
+		return err
+	}
+	return os.Remove(probe)
 }
 
 // stableBaseDir returns the per-user folder that matches the C# host, so both
@@ -250,11 +276,14 @@ func status(message map[string]any) map[string]any {
 	path := statePathFor(vaultKeyFrom(message))
 	s := readState(path)
 	return map[string]any{
-		"ok":        true,
-		"exists":    s != nil,
-		"revision":  revision(s),
-		"updatedAt": updatedAt(s),
-		"path":      path,
+		"ok":                    true,
+		"exists":                s != nil,
+		"revision":              revision(s),
+		"updatedAt":             updatedAt(s),
+		"path":                  path,
+		"dataDir":               dataDir,
+		"dataDirSource":         dataDirSource,
+		"dataDirFallbackReason": dataDirFallbackReason,
 	}
 }
 
@@ -887,6 +916,26 @@ func handle(message map[string]any) map[string]any {
 		return webdavHistory(message)
 	case "webdav-prune":
 		return webdavPrune(message)
+	case "localdir-status":
+		return localDirStatus(message)
+	case "localdir-pull":
+		return localDirPull(message)
+	case "localdir-push":
+		return localDirPush(message)
+	case "localdir-history":
+		return localDirHistory(message)
+	case "localdir-prune":
+		return localDirPrune(message)
+	case "s3-status":
+		return s3Status(message)
+	case "s3-pull":
+		return s3Pull(message)
+	case "s3-push":
+		return s3Push(message)
+	case "s3-history":
+		return s3History(message)
+	case "s3-prune":
+		return s3Prune(message)
 	case "device-status", "device-protect", "device-unlock", "device-forget":
 		return map[string]any{
 			"ok":        false,

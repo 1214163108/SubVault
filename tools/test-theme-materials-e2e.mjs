@@ -36,7 +36,15 @@ try {
       await options.evaluate((settings) => chrome.runtime.sendMessage({ type: 'SV_SET_SETTINGS', settings }), { theme, material });
       await options.reload();
       await options.waitForSelector('#gate', { state: 'hidden' });
-      await options.waitForTimeout(120);
+      // The page applies the saved appearance asynchronously after unlocking;
+      // wait until the requested theme/material is actually on <html> instead
+      // of assuming a fixed 120 ms is always enough.
+      await options.waitForFunction(
+        ([t, m]) => document.documentElement.dataset.theme === t && document.documentElement.dataset.material === m,
+        [theme, material],
+        { timeout: 5000 },
+      );
+      await options.waitForTimeout(80);
       const snap = await options.evaluate(() => {
         const style = getComputedStyle(document.documentElement);
         const card = document.querySelector('.card');

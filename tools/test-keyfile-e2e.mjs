@@ -67,7 +67,11 @@ const result = {
   noFileAfterDisable: noFileAfterDisable.ok,
   statusAfterDisable: statusAfterDisable.keyFile === false,
 };
-result.pass = Object.values(result).every(Boolean);
+result.pass = Object.entries(result)
+  .filter(([key]) => key !== 'disabledError' && key !== 'unlockAfterDisableError')
+  .every(([, value]) => Boolean(value));
+result.disabledError = disabled.error || '';
+result.unlockAfterDisableError = noFileAfterDisable.error || '';
 console.log(JSON.stringify(result, null, 2));
 await context.close();
 if (!result.pass) process.exit(1);

@@ -18,6 +18,19 @@
     clearNativeAutofill: true,
     uiLanguage: 'auto',
     otpToastSeconds: 5,
+    notify: {
+      saveNew: true,
+      saveUpdate: true,
+      saveResult: true,
+      fill: true,
+      copy: true,
+      generate: true,
+      backup: true,
+      sync: true,
+      transfer: true,
+      security: true,
+      other: true,
+    },
   };
 
   const UI_EN = {
@@ -215,6 +228,7 @@
     settings: { ...DEFAULTS },
     settingsLoaded: false,
     settingsVersion: 0,
+    loginActive: false,
     matches: [],
     matchesAt: 0,
     matchesHost: '',
@@ -248,6 +262,7 @@
   let repositionFrame = 0;
   let nativeCheckTimers = [];
   let nativeHooksInstalled = false;
+  let settingsPromise = null;
   const nativeCleared = new WeakSet();
 
   /* ------------------------------------------------------------------ */
@@ -357,8 +372,28 @@
   function looksLikeNewPassword(input) {
     if (!isPasswordInput(input)) return false;
     if (originalAutocomplete(input) === 'new-password') return true;
-    const haystack = `${input.name} ${input.id} ${input.getAttribute('aria-label') || ''}`.toLowerCase();
-    return /new.?password|confirm|repeat|retype|newpass|新密码|确认密码|重复密码/.test(haystack);
+    const haystack = `${input.name} ${input.id} ${input.getAttribute('aria-label') || ''} ${
+      input.placeholder || ''
+    }`.toLowerCase();
+    if (/current|old.?pass|原密码|当前密码|旧密码/.test(haystack)) return false;
+    return /new.?password|confirm|repeat|retype|newpass|新密码|确认密码|重复密码|再次输入|再次确认|设置密码|create.?password/.test(
+      haystack,
+    );
+  }
+
+  const CHANGE_PASSWORD_TEXT_RE =
+    /修改密码|更改密码|重置密码|设置新密码|更换密码|新密码|change\s*password|reset\s*password|new\s*password|update\s*password|create\s*password/i;
+
+  /** Change/reset password forms: the first password box is the current one. */
+  function isChangePasswordForm(form) {
+    if (!form || form === document) return false;
+    const texts = [];
+    for (const node of form.querySelectorAll(
+      'button, input[type="submit"], input[type="button"], h1, h2, h3, h4, legend, label, .title, [role="heading"]',
+    )) {
+      texts.push(node.innerText || node.value || node.getAttribute('aria-label') || '');
+    }
+    return CHANGE_PASSWORD_TEXT_RE.test(texts.join(' '));
   }
 
   const OTP_TEXT_RE =
@@ -423,6 +458,79 @@
     );
   }
 
+  function isContentEditableUsername(element) {
+    if (!(element instanceof HTMLElement) || element instanceof HTMLInputElement) return false;
+    if (!element.isContentEditable || !isVisible(element)) return false;
+    if (element.getAttribute('aria-disabled') === 'true') return false;
+    if (rootHost && (element === rootHost || rootHost.contains(element))) return false;
+    if (element.querySelector?.('input, textarea, select')) return false;
+    const haystack = [
+      element.getAttribute('name') || '',
+      element.id || '',
+      element.getAttribute('autocomplete') || '',
+      element.getAttribute('placeholder') || '',
+      element.getAttribute('aria-label') || '',
+      element.getAttribute('data-testid') || '',
+    ].join(' ').toLowerCase();
+    if (/\bsearch\b|搜索/.test(haystack)) return false;
+    if (/user|email|login|account|phone|mobile|mail|账号|邮箱|手机|用户名/.test(haystack)) return true;
+    const scope = element.closest('form') || document;
+    return Boolean(
+      collectInputs(scope).find(
+        (input) => isPasswordInput(input) && isVisible(input) && !input.disabled && !input.readOnly,
+      ),
+    );
+  }
+
+  function isLoginAnchor(element) {
+    return isUsernameCandidate(element) || isContentEditableUsername(element);
+  }
+
+  function collectEditableCandidates(root = document) {
+    const items = [];
+    const seen = new Set();
+    const visit = (scope) => {
+      for (const element of scope.querySelectorAll(
+        '[contenteditable]:not([contenteditable="false"]), [role="textbox"]',
+      )) {
+        if (!seen.has(element)) {
+          seen.add(element);
+          items.push(element);
+        }
+      }
+      for (const element of scope.querySelectorAll('*')) {
+        if (element === rootHost) continue;
+        if (element.shadowRoot) visit(element.shadowRoot);
+      }
+    };
+    visit(root);
+    return items;
+  }
+
+  function fieldValue(element) {
+    if (!element) return '';
+    if (element instanceof HTMLInputElement) return element.value || '';
+    return String(element.innerText || element.textContent || '').trim();
+  }
+
+  function setFieldValue(element, value) {
+    if (element instanceof HTMLInputElement) {
+      setNativeValue(element, value);
+      return;
+    }
+    if (!(element instanceof HTMLElement) || !element.isContentEditable) return;
+    element.focus({ preventScroll: true });
+    element.textContent = value;
+    try {
+      element.dispatchEvent(
+        new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: value }),
+      );
+    } catch {
+      element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    }
+    element.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+  }
+
   function formOf(element) {
     return element.form || element.closest('form') || document;
   }
@@ -468,7 +576,14 @@
     if (looksLikeNewPassword(input)) return false;
     const form = formOf(input);
     if (form !== document && signsUpForm(form)) return false;
-    if (form !== document && visiblePasswordFields(form).length > 1) return false;
+    if (form !== document && visiblePasswordFields(form).length > 1) {
+      // Change-password forms: only the first field is the current password
+      // that the picker should fill; the new/confirm fields get the generator.
+      if (isChangePasswordForm(form)) {
+        return visiblePasswordFields(form)[0] === input;
+      }
+      return false;
+    }
     return true;
   }
 
@@ -479,14 +594,19 @@
   }
 
   function firstUsernameField() {
-    return collectInputs(document).find(isUsernameCandidate) || null;
+    return (
+      collectInputs(document).find(isUsernameCandidate) ||
+      collectEditableCandidates(document).find(isContentEditableUsername) ||
+      null
+    );
   }
 
   function findUsernameField(passwordField) {
     const scope = formOf(passwordField);
-    const candidates = collectInputs(scope).filter(
-      (input) => isUsernameCandidate(input) && !isPasswordInput(input),
-    );
+    const candidates = [
+      ...collectInputs(scope).filter((input) => isUsernameCandidate(input) && !isPasswordInput(input)),
+      ...collectEditableCandidates(scope).filter(isContentEditableUsername),
+    ];
     if (candidates.length === 0) return null;
 
     const byAutocomplete = candidates.find((input) =>
@@ -568,7 +688,7 @@
     nativeCleared.add(input);
     setNativeValue(input, '');
     if (announce) {
-      showToast('已接管浏览器自动填充，请用钥匙选择 SubVault 账号');
+      showToast('已接管浏览器自动填充，请用钥匙选择 SubVault 账号', '', { category: 'fill' });
     }
     if (state.settings.autoFill && matches.length === 1) {
       void fillById(matches[0].id, { silent: true });
@@ -646,17 +766,61 @@
     return exceptions[state.host] || {};
   }
 
+  // Mirrors src/lib/notify.js (content scripts cannot import ES modules).
+  const NOTIFY_KEYS = [
+    'saveNew', 'saveUpdate', 'saveResult', 'fill', 'copy', 'generate',
+    'backup', 'sync', 'transfer', 'security', 'other',
+  ];
+
+  function normalizeNotify(input) {
+    const source = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+    const output = {};
+    for (const key of NOTIFY_KEYS) output[key] = source[key] === undefined ? true : Boolean(source[key]);
+    return output;
+  }
+
+  function notifyAllowed(category) {
+    const notify = state.settings?.notify;
+    if (!notify || typeof notify !== 'object') return true;
+    const key = NOTIFY_KEYS.includes(category) ? category : 'other';
+    return notify[key] !== false;
+  }
+
+  function pendingAllowed(pending) {
+    return notifyAllowed(pending?.existing ? 'saveUpdate' : 'saveNew');
+  }
+
+  function classifyToast(message, detail = '') {
+    const text = `${message || ''} ${detail || ''}`;
+    if (/WebDAV|备份|快照|历史副本|恢复说明|覆盖恢复|备份已合并/i.test(text)) return 'backup';
+    if (/同步|宿主/.test(text)) return 'sync';
+    if (/导入|导出|KDBX|CSV|分享|密钥文件|解密/.test(text)) return 'transfer';
+    if (/已复制|复制失败|剪贴板|复制动态码|复制密码/.test(text)) return 'copy';
+    if (/随机密码|已生成|生成密码|无法生成|至少选择一种字符类型/.test(text)) return 'generate';
+    if (/填充|填入|登录框|Passkey|资料字段|身份资料|无法读取密码/.test(text)) return 'fill';
+    if (/已更新现有账号|已更新账号|已新增账号|账号已保存|保存失败|不再提示保存|已恢复删除的账号|已恢复账号|已(更新|新增)账号/.test(text)) return 'saveResult';
+    if (/锁定|解锁|主密码|设备快速|设备绑定|旅行模式|密码库已重置|密码库已清空|销毁/.test(text)) return 'security';
+    return 'other';
+  }
+
   async function getSettings() {
     if (state.settingsLoaded) return state.settings;
+    if (settingsPromise) return settingsPromise;
     const version = state.settingsVersion;
-    const result = await send('SV_GET_SETTINGS');
-    if (version !== state.settingsVersion) return state.settings;
-    if (result.ok && result.settings) {
-      state.settings = { ...DEFAULTS, ...result.settings };
-      state.settingsLoaded = true;
-      applyUiLanguage(state.settings.uiLanguage);
-    }
-    return state.settings;
+    settingsPromise = send('SV_GET_SETTINGS')
+      .then((result) => {
+        if (version !== state.settingsVersion) return state.settings;
+        if (result.ok && result.settings) {
+          state.settings = { ...DEFAULTS, ...result.settings, notify: normalizeNotify(result.settings?.notify) };
+          state.settingsLoaded = true;
+          applyUiLanguage(state.settings.uiLanguage);
+        }
+        return state.settings;
+      })
+      .finally(() => {
+        settingsPromise = null;
+      });
+    return settingsPromise;
   }
 
   async function getMatches(force = false) {
@@ -714,7 +878,7 @@
     const sequence = Array.isArray(result.fillSequence) ? result.fillSequence : [];
     for (const step of sequence) {
       if (step.type === 'username') {
-        if (usernameField && result.username) setNativeValue(usernameField, result.username);
+        if (usernameField && result.username) setFieldValue(usernameField, result.username);
         usernameField?.focus?.({ preventScroll: true });
       } else if (step.type === 'password') {
         if (passwordField && result.password) setNativeValue(passwordField, result.password);
@@ -728,7 +892,7 @@
         tabToNext(document.activeElement);
       } else if (step.type === 'enter') {
         if (state.settings?.allowSequenceSubmit !== true) {
-          showToast('序列已暂停', '“按 Enter”需要在设置中允许后才会执行');
+          showToast('序列已暂停', '“按 Enter”需要在设置中允许后才会执行', { category: 'fill' });
           break;
         }
         const active = document.activeElement;
@@ -753,10 +917,16 @@
     const result = await send('SV_GET_PROFILE', { id });
     if (!result.ok) {
       if (isLockedError(result.error)) showLockedHint();
-      else showToast(result.error || '资料填充失败');
+      else showToast(result.error || '资料填充失败', '', { category: 'fill' });
       return false;
     }
     const profile = result.profile || {};
+    const cardNumber = String(profile.cardNumber || '').replace(/\D/g, '');
+    const expMatch = /^(\d{1,2})\s*\/\s*(\d{2}|\d{4})$/.exec(String(profile.cardExpiry || '').trim());
+    const expMonth = expMatch ? expMatch[1].replace(/^0(\d)$/, '$1') : '';
+    const expMonthPadded = expMatch ? expMatch[1].padStart(2, '0') : '';
+    const expYear2 = expMatch ? (expMatch[2].length === 4 ? expMatch[2].slice(2) : expMatch[2]) : '';
+    const expYear4 = expMatch ? (expMatch[2].length === 4 ? expMatch[2] : `20${expMatch[2]}`) : '';
     const buckets = [
       { value: profile.fullName, keys: ['fullname', 'full-name', 'realname', '真实姓名', '姓名', 'displayname', 'display-name'] },
       { value: profile.email, keys: ['email', 'e-mail', '邮箱', '邮件地址'] },
@@ -764,6 +934,14 @@
       { value: profile.address, keys: ['street-address', 'address', '地址', '详细地址'] },
       { value: profile.company, keys: ['organization', 'company', '公司', '单位'] },
       { value: profile.website, keys: ['website', '网址'] },
+      { value: cardNumber, keys: ['cc-number', 'cardnumber', 'card-number', 'card_number', 'creditcard', 'credit-card', '卡号'] },
+      { value: profile.cardHolder, keys: ['cc-name', 'cardholder', 'card-holder', 'card_holder', '持卡人'] },
+      { value: expMonthPadded, keys: ['cc-exp-month', 'exp-month', 'expiry-month', 'exp_month'] },
+      { value: expMonth, keys: ['expmonth', 'card-exp-month'] },
+      { value: expYear4, keys: ['cc-exp-year', 'exp-year', 'expiry-year', 'exp_year'] },
+      { value: expYear2, keys: ['expyear', 'card-exp-year'] },
+      { value: profile.cardExpiry, keys: ['cc-exp', 'expiry', '有效期'] },
+      { value: profile.cardCvc, keys: ['cc-csc', 'cc-cvc', 'security-code', 'cvc', 'cvv', 'csc', '安全码'] },
     ];
     let filled = 0;
     const candidates = [...collectInputs(document), ...document.querySelectorAll('textarea')];
@@ -798,10 +976,10 @@
       }
     }
     if (!filled) {
-      showToast('没有找到可填入的资料字段');
+      showToast('没有找到可填入的资料字段', '', { category: 'fill' });
       return false;
     }
-    showToast(profile.name || '身份资料', '已填入资料');
+    showToast(profile.name || '身份资料', '已填入资料', { category: 'fill' });
     return true;
   }
 
@@ -813,13 +991,13 @@
         ? state.activePassword
         : firstUsernameField();
     if (!passwordField && !usernameFallback) {
-      if (!silent) showToast('没有找到可填充的登录框');
+      if (!silent) showToast('没有找到可填充的登录框', '', { category: 'fill' });
       return false;
     }
     const result = await send('SV_FILL', { id });
     if (!result.ok) {
       if (isLockedError(result.error)) showLockedHint();
-      else if (!silent) showToast(result.error || '填充失败');
+      else if (!silent) showToast(result.error || '填充失败', '', { category: 'fill' });
       return false;
     }
 
@@ -830,24 +1008,24 @@
       await runFillSequence(result, passwordField, usernameField);
       hidePanel();
       hideTrigger();
-      if (!silent) showToast(result.username || '当前账号', '已按填充序列执行');
+      if (!silent) showToast(result.username || '当前账号', '已按填充序列执行', { category: 'fill' });
       return true;
     }
 
     if (!passwordField && usernameFallback) {
-      setNativeValue(usernameFallback, result.username);
+      setFieldValue(usernameFallback, result.username);
       usernameFallback.focus({ preventScroll: true });
       hidePanel();
       hideTrigger();
-      if (!silent) showToast(result.username || '当前账号', '已填入用户名');
+      if (!silent) showToast(result.username || '当前账号', '已填入用户名', { category: 'fill' });
       return true;
     }
 
-    if (usernameField && result.username) setNativeValue(usernameField, result.username);
+    if (usernameField && result.username) setFieldValue(usernameField, result.username);
     if (!result.password) {
       hidePanel();
       hideTrigger();
-      if (!silent) showToast(result.username || result.title || '当前账号', '该账号仅保存了 Passkey 记录，请使用系统 Passkey 登录');
+      if (!silent) showToast(result.username || result.title || '当前账号', '该账号仅保存了 Passkey 记录，请使用系统 Passkey 登录', { category: 'fill' });
       return true;
     }
     setNativeValue(passwordField, result.password);
@@ -867,7 +1045,7 @@
       const detail = result.title && result.title !== account
         ? `已填入账号 · ${result.title}`
         : '已填入账号';
-      showToast(account, otpFilled ? `${detail}和动态码` : detail);
+      showToast(account, otpFilled ? `${detail}和动态码` : detail, { category: 'fill' });
     }
     return true;
   }
@@ -1004,6 +1182,9 @@
     .sv-x:hover { background: #f1f5f9; color: #475569; }
     .sv-list { overflow-y: auto; padding: 6px; }
     .sv-empty { padding: 18px 12px; text-align: center; font-size: 12px; color: #94a3b8; }
+    .sv-empty-action { display: block; margin: 0 auto 12px; }
+    .sv-risk { padding: 6px 12px; font-size: 11px; line-height: 1.5; color: #b45309; background: rgba(245,158,11,.12); border-top: 1px solid rgba(245,158,11,.25); }
+    .sv-item[draggable="true"] { cursor: grab; }
     .sv-item.is-active { background: rgba(99,102,241,.12); }
     .sv-item {
       width: 100%; display: flex; align-items: center; gap: 10px;
@@ -1382,6 +1563,7 @@
             <button class="sv-x sv-panel-close" type="button" aria-label="关闭">×</button>
           </div>
           <div class="sv-list" id="sv-list" role="listbox" aria-label="账号列表"></div>
+          <div class="sv-risk" data-subvault-risk hidden></div>
           <div class="sv-panel-foot">
             <span class="sv-mode"></span>
             <button class="sv-link sv-manage" type="button">管理密码库</button>
@@ -1433,6 +1615,7 @@
       panelClose: shadow.querySelector('.sv-panel-close'),
       panelSub: shadow.querySelector('.sv-head-sub'),
       list: shadow.querySelector('.sv-list'),
+      risk: shadow.querySelector('[data-subvault-risk]'),
       mode: shadow.querySelector('.sv-mode'),
       manage: shadow.querySelector('.sv-manage'),
       banner: shadow.querySelector('.sv-banner'),
@@ -1516,10 +1699,29 @@
     });
 
     ui.list.addEventListener('click', (event) => {
+      const emptyAction = event.target.closest('.sv-empty-action');
+      if (emptyAction) {
+        void saveCurrentInputs();
+        return;
+      }
       const button = event.target.closest('.sv-item');
       if (!button) return;
       const id = button.dataset.id;
       if (id) void fillById(id);
+    });
+    ui.list.addEventListener('dragstart', (event) => {
+      const item = event.target.closest?.('.sv-item');
+      if (!item) return;
+      state.draggingEntryId = item.dataset.id || '';
+      try {
+        event.dataTransfer.setData('text/x-subvault-entry', state.draggingEntryId);
+        event.dataTransfer.effectAllowed = 'copy';
+      } catch {
+        /* synthetic drag events have no dataTransfer */
+      }
+    });
+    ui.list.addEventListener('dragend', () => {
+      state.draggingEntryId = '';
     });
 
     ui.save.addEventListener('click', () => void saveCurrentBanner());
@@ -1588,12 +1790,26 @@
         )
       : state.matches;
 
+    if (ui.risk) {
+      const risks = [];
+      if (location.protocol === 'http:') risks.push('当前页面使用 HTTP，密码可能被窃听，请尽快改用 HTTPS');
+      if (window.top !== window) risks.push('登录框位于 iframe 中，请确认所属网站可信');
+      ui.risk.hidden = risks.length === 0;
+      ui.risk.textContent = risks.join('；');
+    }
     if (matches.length === 0) {
       state.anchorField?.removeAttribute?.('aria-activedescendant');
       const empty = document.createElement('div');
       empty.className = 'sv-empty';
       empty.textContent = query ? '没有匹配的账号' : '当前网站还没有保存的账号';
       ui.list.appendChild(empty);
+      if (!query) {
+        const saveCurrent = document.createElement('button');
+        saveCurrent.type = 'button';
+        saveCurrent.className = 'sv-link sv-empty-action';
+        saveCurrent.textContent = '保存当前输入到此网站';
+        ui.list.appendChild(saveCurrent);
+      }
       return;
     }
     if (state.activeIndex >= matches.length) state.activeIndex = 0;
@@ -1609,6 +1825,7 @@
       button.setAttribute('role', 'option');
       button.id = `sv-option-${index}`;
       button.tabIndex = index === state.activeIndex ? 0 : -1;
+      button.draggable = true;
       button.setAttribute('aria-selected', index === state.activeIndex ? 'true' : 'false');
       if (index === state.activeIndex) button.classList.add('is-active');
       index += 1;
@@ -1661,7 +1878,7 @@
       state.activePassword = field;
     }
     state.panelOpen = true;
-    state.search = String(field.value || '');
+    state.search = fieldValue(field);
     state.activeIndex = 0;
     ui.panel.hidden = false;
     ui.trigger.hidden = false;
@@ -1809,7 +2026,8 @@
     });
   }
 
-  function showToast(title, detail = '', { error = false } = {}) {
+  function showToast(title, detail = '', { error = false, category = '' } = {}) {
+    if (!notifyAllowed(category || classifyToast(title, detail))) return;
     if (!ensureUi()) return;
     applyBannerPosition();
     ui.toast.replaceChildren();
@@ -1903,6 +2121,8 @@
 
   function showSaveBanner(pending) {
     if (!isTopFrame) return;
+    if (!state.loginActive) activateLoginRuntime();
+    if (!pendingAllowed(pending)) return;
     if (!ensureUi() || !pending?.id) return;
     if (state.banner?.id === pending.id) return;
     applyBannerPosition();
@@ -1933,6 +2153,7 @@
   function showLockedHint({ initialized = true } = {}) {
     if (!isTopFrame) return;
     if (!state.settings.savePrompt || sitePolicy().disableSavePrompt) return;
+    if (!notifyAllowed('saveNew') && !notifyAllowed('saveUpdate')) return;
     if (state.lockedHintShown) return;
     if (!ensureUi()) return;
     applyBannerPosition();
@@ -1963,14 +2184,14 @@
       ui.dismiss.disabled = false;
       ui.ignore.disabled = false;
       if (isLockedError(result.error)) showLockedHint();
-      else showToast(result.error || '保存失败');
+      else showToast(result.error || '保存失败', '', { category: 'saveResult' });
       return;
     }
     const savedBanner = { ...(state.banner || {}) };
     hideBanner();
     const account = savedBanner.username || '当前账号';
     const action = result.updated ? '更新' : '新增';
-    showToast(account, `已${action}账号 · ${savedBanner.host || state.host}`);
+    showToast(account, `已${action}账号 · ${savedBanner.host || state.host}`, { category: 'saveResult' });
     state.matchesAt = 0;
     void getMatches(true);
     showNextPending();
@@ -1991,12 +2212,17 @@
     if (!state.host) return;
     hideBanner();
     const result = await send('SV_IGNORE_SITE', { host: state.host });
-    if (result.ok) showToast('此网站将不再提示保存');
+    if (result.ok) showToast('此网站将不再提示保存', '', { category: 'saveResult' });
   }
 
   function showNextPending() {
-    const next = state.pendingQueue.shift();
-    if (next) showSaveBanner(next);
+    while (state.pendingQueue.length > 0) {
+      const next = state.pendingQueue.shift();
+      if (pendingAllowed(next)) {
+        showSaveBanner(next);
+        return;
+      }
+    }
   }
 
   async function initPending() {
@@ -2005,8 +2231,12 @@
     if (!result.ok || result.locked) return;
     const pending = Array.isArray(result.pending) ? result.pending : [];
     if (pending.length === 0) return;
-    state.pendingQueue = pending.slice(1);
-    if (!state.banner) showSaveBanner(pending[0]);
+    if (!state.settingsLoaded) await getSettings();
+    if (!state.settings.savePrompt) return;
+    const allowed = pending.filter(pendingAllowed);
+    if (allowed.length === 0) return;
+    state.pendingQueue = allowed.slice(1);
+    if (!state.banner) showSaveBanner(allowed[0]);
   }
 
   async function offerSave(username, password) {
@@ -2068,7 +2298,17 @@
     const form = formOf(input);
     if (form === document) return false;
     if (signsUpForm(form)) return true;
-    return visiblePasswordFields(form).length > 1;
+    const passwords = visiblePasswordFields(form);
+    if (passwords.length > 1) {
+      if (isChangePasswordForm(form)) {
+        const firstNew = passwords.findIndex((field) => looksLikeNewPassword(field));
+        const current = firstNew > 0 ? firstNew : passwords[0];
+        return input !== current;
+      }
+      return true;
+    }
+    if (isChangePasswordForm(form)) return true;
+    return false;
   }
 
   function firstSignupPasswordField() {
@@ -2119,12 +2359,12 @@
     }
     const result = await send('SV_GET_ALIASES');
     if (!result.ok) {
-      showToast(result.error || '无法读取别名', '', { error: true });
+      showToast(result.error || '无法读取别名', '', { error: true, category: 'fill' });
       return;
     }
     const aliases = Array.isArray(result.aliases) ? result.aliases : [];
     if (!aliases.length) {
-      showToast('还没有保存的别名', '在账号条目中填写“注册邮箱/别名”后即可使用');
+      showToast('还没有保存的别名', '在账号条目中填写“注册邮箱/别名”后即可使用', { category: 'fill' });
       return;
     }
     ui.aliasList.replaceChildren();
@@ -2160,7 +2400,7 @@
       document.execCommand('copy');
       helper.remove();
     }
-    showToast('已复制别名邮箱', text);
+    showToast('已复制别名邮箱', text, { category: 'copy' });
     hideAliasPanel();
   }
 
@@ -2233,7 +2473,7 @@
       document.execCommand('copy');
       helper.remove();
     }
-    showToast('动态码已复制', code);
+    showToast('动态码已复制', code, { category: 'copy' });
   }
 
   function fillSiteOtp() {
@@ -2241,13 +2481,13 @@
     const field = state.otpField;
     if (!code || code === '------') return;
     if (!(field instanceof HTMLInputElement) || !field.isConnected) {
-      showToast('请先点击页面上的验证码输入框');
+      showToast('请先点击页面上的验证码输入框', '', { category: 'fill' });
       return;
     }
     setNativeValue(field, code);
     field.dispatchEvent(new Event('input', { bubbles: true }));
     field.dispatchEvent(new Event('change', { bubbles: true }));
-    showToast('已填入动态验证码', code);
+    showToast('已填入动态验证码', code, { category: 'fill' });
   }
 
   async function generateForSignup() {
@@ -2260,9 +2500,9 @@
       showLockedHint();
       return;
     }
-    const result = await send('SV_GENERATE_PASSWORD', { options: { length: 20 } });
+    const result = await send('SV_GENERATE_PASSWORD', { options: {}, host: state.host });
     if (!result.ok || !result.password) {
-      showToast(result.error || '无法生成密码', '', { error: true });
+      showToast(result.error || '无法生成密码', '', { error: true, category: 'generate' });
       return;
     }
     if (state.locked || !field.isConnected) return;
@@ -2275,7 +2515,7 @@
       if (isSignupPasswordField(sibling)) setNativeValue(sibling, value);
     }
     state.lastCaptureAt = 0;
-    showToast('已生成强密码', '请在完成注册后保存到 SubVault');
+    showToast('已生成强密码', '请在完成注册后保存到 SubVault', { category: 'generate' });
   }
 
   function onSubmitClick(event) {
@@ -2292,11 +2532,29 @@
         .replace(/[\s\u200B-\u200D\uFEFF]+/g, '')
         .slice(0, 80);
     const isExcluded = (label) =>
-      /logout|signout|退出|忘记|forgot/i.test(label);
+      /logout|signout|退出|忘记|forgot|ログアウト|로그아웃|abmelden|déconnexion|desconectar|cerrarsesi[oó]n|выйти|выход|パスワードを忘れ|비밀번호를잊/i.test(
+        label,
+      );
     const isLoginLabel = (label) =>
-      /login|signin|continue|next|submit|登录|登入|下一步|继续|提交/i.test(label);
+      /login|signin|continue|next|submit|登录|登入|下一步|继续|提交|ログイン|サインイン|続行|次へ|送信|로그인|계속|다음|제출|anmelden|einloggen|weiter|fortfahren|absenden|connexion|connecter|continuer|suivant|valider|acceder|entrar|iniciar ?sesi[oó]n|continuar|siguiente|enviar|войти|вход|продолжить|далее|отправить/i.test(
+        label,
+      );
     const isSignupLabel = (label) =>
-      /signup|sign.?up|register|createaccount|创建账号|创建账户|注册/i.test(label);
+      /signup|sign.?up|register|createaccount|创建账号|创建账户|注册|新規登録|登録|회원가입|registrieren|inscrire|registrarse|регистрация/i.test(
+        label,
+      );
+    // Labels that are unambiguous enough to treat a plain span/div as a button
+    // even without cursor:pointer or role=button. Whitespace is already removed.
+    const EXACT_LOGIN_LABELS = [
+      '登录', '登入', '下一步', '继续', '提交', '注册',
+      'login', 'signin', 'continue', 'next', 'submit', 'signup', 'register',
+      'ログイン', 'サインイン', '次へ', '続行', '送信', '登録', '新規登録',
+      '로그인', '계속', '다음', '제출', '회원가입',
+      'anmelden', 'einloggen', 'weiter', 'fortfahren', 'absenden', 'registrieren',
+      'connexion', 'seconnecter', 'continuer', 'suivant', 'valider', "s'inscrire",
+      'acceder', 'iniciarsesión', 'entrar', 'continuar', 'siguiente', 'enviar', 'registrarse',
+      'войти', 'вход', 'продолжить', 'далее', 'отправить', 'регистрация',
+    ];
 
     let control = target.closest(
       'button, input[type="submit"], input[type="image"], input[type="button"], [role="button"], a',
@@ -2332,10 +2590,7 @@
           !['FORM', 'LABEL', 'INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName)
         ) {
           const style = getComputedStyle(element);
-          const exactLogin =
-            /^(登录|登入|下一步|继续|提交|注册|login|signin|continue|next|signup|register)$/i.test(
-              text,
-            );
+          const exactLogin = EXACT_LOGIN_LABELS.includes(text.toLowerCase());
           const isClickable =
             element.matches('[role="button"], [onclick], [tabindex]') ||
             style.cursor === 'pointer' ||
@@ -2421,16 +2676,26 @@
     if (!state.panelOpen) return;
     const input = eventInput(event);
     if (input !== state.anchorField) return;
-    state.search = input.value;
+    state.search = fieldValue(input);
     state.activeIndex = 0;
     renderPanel();
     positionUi();
   }
 
   function eventInput(event) {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    const input =
+      path.find((node) => node instanceof HTMLInputElement) ||
+      (event.target instanceof HTMLInputElement ? event.target : null);
+    if (input) return input;
     return (
-      event.composedPath().find((node) => node instanceof HTMLInputElement) ||
-      (event.target instanceof HTMLInputElement ? event.target : null)
+      path.find(
+        (node) =>
+          node instanceof HTMLElement &&
+          node.isContentEditable &&
+          node.hasAttribute('contenteditable') &&
+          node !== rootHost,
+      ) || null
     );
   }
 
@@ -2438,17 +2703,29 @@
     let active = document.activeElement;
     while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
     if (active instanceof HTMLInputElement) return active;
+    if (active instanceof HTMLElement && active.isContentEditable) return active;
     if (shadow?.activeElement instanceof HTMLInputElement) return shadow.activeElement;
+    if (shadow?.activeElement instanceof HTMLElement && shadow.activeElement.isContentEditable) {
+      return shadow.activeElement;
+    }
     return null;
   }
 
   function resolveLoginField(input) {
-    if (!(input instanceof HTMLInputElement)) return null;
     // The account field is the single entry point for the picker. Password
     // fields intentionally do not show a trigger; choosing an account from the
     // username field fills both username and password.
-    if (isPasswordInput(input)) return null;
-    if (isUsernameCandidate(input)) {
+    if (input instanceof HTMLInputElement) {
+      if (isPasswordInput(input)) return null;
+      if (isUsernameCandidate(input)) {
+        const passwordField = findPasswordForUsername(input);
+        return passwordField
+          ? { anchor: input, field: passwordField, usernameOnly: false }
+          : { anchor: input, field: input, usernameOnly: true };
+      }
+      return null;
+    }
+    if (isContentEditableUsername(input)) {
       const passwordField = findPasswordForUsername(input);
       return passwordField
         ? { anchor: input, field: passwordField, usernameOnly: false }
@@ -2488,6 +2765,13 @@
     if (event.composedPath().includes(rootHost)) return;
 
     const target = eventInput(event);
+    if (
+      target &&
+      !state.loginActive &&
+      (isPasswordInput(target) || isLoginAnchor(target) || looksLikeOtp(target))
+    ) {
+      activateLoginRuntime();
+    }
     if (target && looksLikeOtp(target)) {
       hidePanel();
       hideTrigger();
@@ -2562,13 +2846,49 @@
   }
 
   function onFieldPointer(event) {
-    if (!ui) return;
     const path = event.composedPath();
-    if (path.includes(rootHost)) return;
+    if (rootHost && path.includes(rootHost)) return;
     const input = eventInput(event);
     const resolved = resolveLoginField(input);
     if (!resolved) return;
+    if (!state.loginActive) activateLoginRuntime();
     activateField(resolved.anchor, resolved.field, resolved.usernameOnly);
+  }
+
+  function onFieldDragOver(event) {
+    if (!state.draggingEntryId) return;
+    const target = eventInput(event);
+    if (target && (isPasswordInput(target) || isLoginAnchor(target))) {
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+    }
+  }
+
+  function onFieldDrop(event) {
+    const id = state.draggingEntryId || event.dataTransfer?.getData('text/x-subvault-entry') || '';
+    state.draggingEntryId = '';
+    if (!id) return;
+    const target = eventInput(event);
+    if (!target || !(isPasswordInput(target) || isLoginAnchor(target))) return;
+    event.preventDefault();
+    void fillById(id);
+  }
+
+  async function saveCurrentInputs() {
+    await getSettings();
+    const usernameField = firstUsernameField();
+    const passwordField = pickPasswordField() || firstLoginPasswordField();
+    const username = usernameField ? fieldValue(usernameField).slice(0, 320) : '';
+    const password = passwordField instanceof HTMLInputElement ? passwordField.value : '';
+    if (!password && !username) {
+      showToast('请先在登录框输入账号或密码', '', { category: 'fill' });
+      return;
+    }
+    if (password) {
+      await offerSave(username, password);
+    } else {
+      showToast('请先输入密码', '', { category: 'fill' });
+    }
   }
 
   async function tryAutoFill() {
@@ -2580,22 +2900,23 @@
     const matches = await getMatches(true);
     if (matches.length !== 1) return;
     await fillById(matches[0].id, { silent: true });
-    showToast(matches[0].username || matches[0].title || '当前账号', '已自动填入账号');
+    showToast(matches[0].username || matches[0].title || '当前账号', '已自动填入账号', { category: 'fill' });
   }
 
   async function handleShortcut() {
     if (!ensureUi()) return;
+    await getSettings();
     const passwordField = pickPasswordField();
     const usernameField = passwordField ? null : firstUsernameField();
     if (!passwordField && !usernameField) {
-      showToast('没有找到可填写的登录框');
+      showToast('没有找到可填写的登录框', '', { category: 'fill' });
       return;
     }
     state.activePassword = passwordField || usernameField;
     state.usernameOnly = !passwordField;
     const matches = await getMatches(true);
     if (matches.length === 0) {
-      showToast(state.locked ? '请先解锁 SubVault' : '当前网站还没有保存的账号');
+      showToast(state.locked ? '请先解锁 SubVault' : '当前网站还没有保存的账号', '', { category: 'fill' });
       return;
     }
     if (matches.length === 1) {
@@ -2607,12 +2928,13 @@
 
   async function handleGenerateShortcut() {
     if (!ensureUi()) return;
+    await getSettings();
     const options = state.settings?.generatorOptions || {};
     try {
       const result = await send('SV_GENERATE_PASSWORD', { options });
       const password = result?.password || '';
       if (!password) {
-        showToast('无法生成密码');
+        showToast('无法生成密码', '', { category: 'generate' });
         return;
       }
       const target = document.activeElement;
@@ -2623,13 +2945,13 @@
         target.value = password;
         target.dispatchEvent(new Event('input', { bubbles: true }));
         target.dispatchEvent(new Event('change', { bubbles: true }));
-        showToast('已生成并填入随机密码');
+        showToast('已生成并填入随机密码', '', { category: 'generate' });
         return;
       }
       await navigator.clipboard.writeText(password).catch(() => {});
-      showToast('已生成随机密码并复制');
+      showToast('已生成随机密码并复制', '', { category: 'generate' });
     } catch {
-      showToast('无法生成密码');
+      showToast('无法生成密码', '', { category: 'generate' });
     }
   }
 
@@ -2640,18 +2962,18 @@
   function installObserver() {
     if (!document.documentElement) return;
     observer = new MutationObserver((records) => {
-      let touched = false;
+      const added = [];
       for (const record of records) {
         for (const node of record.addedNodes) {
           if (!(node instanceof Element)) continue;
-          if (node.matches?.('input') || node.querySelector?.('input')) {
-            touched = true;
-            break;
-          }
+          if (node.matches?.('input') || node.querySelector?.('input')) added.push(node);
         }
-        if (touched) break;
       }
-      if (!touched) return;
+      if (added.length === 0) return;
+      if (!state.loginActive) {
+        if (added.some((node) => nodeHasLoginInput(node))) activateLoginRuntime();
+        return;
+      }
       clearTimeout(markTimer);
       markTimer = setTimeout(() => {
         applyTakeoverMarking();
@@ -2671,6 +2993,8 @@
     document.addEventListener('click', onDocumentClick, true);
     document.addEventListener('pointerover', onFieldPointer, true);
     document.addEventListener('pointerdown', onFieldPointer, true);
+    document.addEventListener('dragover', onFieldDragOver, true);
+    document.addEventListener('drop', onFieldDrop, true);
     document.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('scroll', positionUi, true);
     window.addEventListener('resize', positionUi);
@@ -2682,23 +3006,47 @@
     });
   }
 
-  function onDomReady() {
-    getSettings().then(() => {
+  function hasLoginInput() {
+    if (document.querySelector('input[type="password"]')) return true;
+    for (const input of collectInputs(document)) {
+      if (isUsernameCandidate(input) || looksLikeOtp(input)) return true;
+    }
+    return collectEditableCandidates(document).some(isContentEditableUsername);
+  }
+
+  function nodeHasLoginInput(node) {
+    const inputs = node instanceof HTMLInputElement ? [node] : collectInputs(node);
+    for (const input of inputs) {
+      if (isPasswordInput(input) || isUsernameCandidate(input) || looksLikeOtp(input)) return true;
+    }
+    return collectEditableCandidates(node).some(isContentEditableUsername);
+  }
+
+  function activateLoginRuntime() {
+    if (state.loginActive) return;
+    state.loginActive = true;
+    installNativeAutofillHooks();
+    ensureUi();
+    void getSettings().then(() => {
       applyBannerPosition();
       applyTakeoverMarking();
       scheduleNativeChecks();
       if (state.settings.autoFill) setTimeout(() => void tryAutoFill(), 700);
     });
-    buildUi();
+  }
+
+  function onDomReady() {
     installDocumentListeners();
     installObserver();
-    installNativeAutofillHooks();
+    // Most pages have no login form. Stay idle (no shadow UI, no settings
+    // request, no autofill timers) until a login field appears or is focused.
+    if (hasLoginInput()) activateLoginRuntime();
     setTimeout(() => void initPending(), 550);
   }
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !changes.settings) return;
-    state.settings = { ...DEFAULTS, ...(changes.settings.newValue || {}) };
+    state.settings = { ...DEFAULTS, ...(changes.settings.newValue || {}), notify: normalizeNotify(changes.settings.newValue?.notify) };
     state.settingsLoaded = true;
     state.settingsVersion += 1;
     applyUiLanguage(state.settings.uiLanguage);
@@ -2730,7 +3078,7 @@
       return undefined;
     }
     if (message.type === 'SV_SETTINGS_CHANGED') {
-      state.settings = { ...DEFAULTS, ...(message.settings || {}) };
+      state.settings = { ...DEFAULTS, ...(message.settings || {}), notify: normalizeNotify(message.settings?.notify) };
       state.settingsLoaded = true;
       state.settingsVersion += 1;
       applyUiLanguage(state.settings.uiLanguage);
@@ -2764,8 +3112,10 @@
       state.matchesHost = '';
       state.lockedHintShown = false;
       if (isTopFrame) {
-        applyTakeoverMarking();
-        scheduleNativeChecks();
+        if (state.loginActive) {
+          applyTakeoverMarking();
+          scheduleNativeChecks();
+        }
         void initPending();
         const active = activeInputElement();
         let resolved = resolveLoginField(active);
@@ -2789,7 +3139,9 @@
       return undefined;
     }
     if (message.type === 'SV_PENDING_AVAILABLE') {
-      if (isTopFrame && message.pending) showSaveBanner(message.pending);
+      if (isTopFrame && message.pending && pendingAllowed(message.pending)) {
+        showSaveBanner(message.pending);
+      }
       return undefined;
     }
     return undefined;
@@ -2801,6 +3153,4 @@
     onDomReady();
   }
 
-  installNativeAutofillHooks();
-  void getSettings();
 })();

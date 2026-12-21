@@ -278,12 +278,25 @@ export function siteKeyFor(host, isolatedDomains = [], options = {}) {
  */
 export function matchesHost(entry, host, isolatedDomains = [], options = {}) {
   if (!entry || !entry.host) return false;
-  const entryKey = siteKeyFor(entry.host, isolatedDomains, {
-    port: entry.port,
-    portIsolation: options.portIsolation,
-  });
   const targetKey = siteKeyFor(host, isolatedDomains, options);
-  return Boolean(entryKey) && entryKey === targetKey;
+  if (!targetKey) return false;
+  const candidates = [{ host: entry.host, port: entry.port }];
+  if (Array.isArray(entry.urls)) {
+    for (const extra of entry.urls) {
+      const parsed = parseHttpUrl(extra);
+      if (parsed?.hostname) {
+        candidates.push({ host: parsed.hostname, port: normalizePort(parsed.port) });
+      }
+    }
+  }
+  for (const candidate of candidates) {
+    const entryKey = siteKeyFor(candidate.host, isolatedDomains, {
+      port: candidate.port,
+      portIsolation: options.portIsolation,
+    });
+    if (entryKey && entryKey === targetKey) return true;
+  }
+  return false;
 }
 
 export function isValidHost(value) {

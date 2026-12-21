@@ -52,11 +52,19 @@ async function openExtension(profile) {
 
 const profileA = path.join(root, '.tmp-host', 'profile-a');
 const profileB = path.join(root, '.tmp-host', 'profile-b');
-fs.rmSync(profileA, { recursive: true, force: true });
-fs.rmSync(profileB, { recursive: true, force: true });
+for (const dir of [profileA, profileB]) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+  } catch (error) {
+    console.warn(`stale profile could not be removed for ${dir}: ${error.message}`);
+  }
+}
 
 let a;
 let b;
+// Every browser opened mid-test is tracked so a failure cannot leak a running
+// Chromium that keeps the profile directory locked for the next run.
+const extraContexts = [];
 try {
   a = await openExtension(profileA);
   const setupA = await a.page.evaluate(() =>
@@ -64,9 +72,19 @@ try {
   );
   if (!setupA?.ok) throw new Error(`A setup: ${setupA?.error}`);
   // The privacy shield appears whenever the page loses focus, which makes the
-  // import-gate clicks below flaky; these tests never rely on it.
+  // import-gate clicks below flaky; these tests never rely on it. Chromium also
+  // reports this offscreen window as idle/locked, which would lock the vault and
+  // stop it from publishing, so the idle and auto-lock paths are disabled too.
   await a.page.evaluate(() =>
-    chrome.runtime.sendMessage({ type: 'SV_SET_SETTINGS', settings: { privacyShieldOnBlur: false } }),
+    chrome.runtime.sendMessage({
+      type: 'SV_SET_SETTINGS',
+      settings: {
+        privacyShieldOnBlur: false,
+        lockOnSystemLock: false,
+        lockOnSystemIdle: false,
+        autoLockMinutes: 0,
+      },
+    }),
   );
   await a.page.evaluate(() =>
     chrome.runtime.sendMessage({
@@ -85,6 +103,12 @@ try {
   a = null;
 
   b = await openExtension(profileB);
+  await b.page.evaluate(() =>
+    chrome.runtime.sendMessage({
+      type: 'SV_SET_SETTINGS',
+      settings: { lockOnSystemLock: false, lockOnSystemIdle: false, autoLockMinutes: 0 },
+    }),
+  );
   await b.page.waitForSelector('#gateImportPrompt:not([hidden])', { timeout: 10000 });
   fs.mkdirSync(path.join(root, 'docs'), { recursive: true });
   await b.page.screenshot({ path: path.join(root, 'docs', 'sync-import-gate.png') });
@@ -117,6 +141,7 @@ try {
   const after = await b.page.evaluate(() => chrome.runtime.sendMessage({ type: 'SV_LIST_ENTRIES' }));
 
   const a2 = await openExtension(profileA);
+  extraContexts.push(a2.context);
   const unlockA = await a2.page.evaluate(() =>
     chrome.runtime.sendMessage({ type: 'SV_UNLOCK', password: 'SubVault-Test-2026!Qm7#' }),
   );
@@ -146,11 +171,12 @@ try {
   }
 
   const a3 = await openExtension(profileA);
+  extraContexts.push(a3.context);
   const unlockA3 = await a3.page.evaluate(() =>
     chrome.runtime.sendMessage({ type: 'SV_UNLOCK', password: 'SubVault-Test-2026!Qm7#' }),
   );
   if (!unlockA3?.ok) throw new Error(`A3 unlock: ${unlockA3?.error}`);
-  await a3.page.evaluate(() =>
+  const addCarol = await a3.page.evaluate(() =>
     chrome.runtime.sendMessage({
       type: 'SV_ADD_ENTRY',
       entry: {
@@ -161,19 +187,49 @@ try {
       },
     }),
   );
-  await new Promise((resolve) => setTimeout(resolve, 1500));
+  // Wait until A has actually pushed carol to the host (bob's push bumped the
+  // host revision by one, carol's push must bump it once more); closing A on
+  // a fixed timer raced the push and left B with nothing to pull.
+  let carolRevision = 0;
+  let carolStatus = null;
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    carolStatus = await a3.page.evaluate(() => chrome.runtime.sendMessage({ type: 'SV_SYNC_STATUS' }));
+    carolRevision = Number(carolStatus?.revision) || 0;
+    if (carolRevision > Number(statusB.revision || 0) + 1) break;
+  }
+  if (carolRevision <= Number(statusB.revision || 0) + 1) {
+    const dbg = await a3.page.evaluate(async () => ({
+      status: await chrome.runtime.sendMessage({ type: 'SV_SYNC_STATUS' }),
+      entries: (await chrome.runtime.sendMessage({ type: 'SV_LIST_ENTRIES' }))?.entries?.map((e) => e.username),
+    }));
+    console.log('CAROL_DEBUG', JSON.stringify({ addCarol, carolStatus, statusB, dbg }));
+    throw new Error(`A did not push the post-restart entry to the host (revision ${carolRevision})`);
+  }
   await a3.context.close();
 
   const cdp = await b.context.newCDPSession(b.page);
   await cdp.send('ServiceWorker.enable').catch(() => {});
   await cdp.send('ServiceWorker.stopAllWorkers').catch(() => {});
   await new Promise((resolve) => setTimeout(resolve, 300));
-  await b.page.evaluate(() => chrome.runtime.sendMessage({ type: 'SV_SYNC_NOW' }));
-  await new Promise((resolve) => setTimeout(resolve, 500));
-  const afterRestart = await b.page.evaluate(() =>
-    chrome.runtime.sendMessage({ type: 'SV_LIST_ENTRIES' }),
+  const restartSync = await b.page.evaluate(() =>
+    chrome.runtime.sendMessage({ type: 'SV_SYNC_NOW' }).catch((error) => ({ error: String(error) })),
   );
+  let afterRestart = { entries: [] };
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    afterRestart = await b.page.evaluate(() => chrome.runtime.sendMessage({ type: 'SV_LIST_ENTRIES' }));
+    if (afterRestart.entries?.some((entry) => entry.username === 'carol')) break;
+    await b.page.evaluate(() =>
+      chrome.runtime.sendMessage({ type: 'SV_SYNC_NOW' }).catch(() => {}),
+    );
+  }
   if (!afterRestart.entries?.some((entry) => entry.username === 'carol')) {
+    const debug = await b.page.evaluate(async () => ({
+      status: await chrome.runtime.sendMessage({ type: 'SV_SYNC_STATUS' }),
+      entries: (await chrome.runtime.sendMessage({ type: 'SV_LIST_ENTRIES' }))?.entries?.length,
+    }));
+    console.log('RESTART_DEBUG', JSON.stringify({ restartSync, debug }));
     throw new Error('B did not recover the missed update after service worker restart');
   }
 
@@ -197,8 +253,21 @@ try {
     ),
   );
 } finally {
+  for (const context of extraContexts) {
+    try {
+      await context.close();
+    } catch {
+      /* already closed */
+    }
+  }
   if (a) await a.context.close();
   if (b) await b.context.close();
-  fs.rmSync(profileA, { recursive: true, force: true });
-  fs.rmSync(profileB, { recursive: true, force: true });
+  // Windows may keep profile files locked for a moment after Chromium exits.
+  for (const dir of [profileA, profileB]) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+    } catch (error) {
+      console.warn(`cleanup skipped for ${dir}: ${error.message}`);
+    }
+  }
 }

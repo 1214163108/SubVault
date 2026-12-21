@@ -143,85 +143,146 @@
           </div>
           <p class="form-error" id="unlockError" hidden></p>
           <button id="unlockBtn" class="btn primary block" type="button">解锁</button>
+          <div id="takeoverBox" class="gate-takeover" hidden>
+            <p>本机同步目录里还有另一个密码库。</p>
+            <label class="field" id="takeoverKeyFileRow" hidden>
+              <span>密钥文件（若已启用）</span>
+              <input id="takeoverKeyFile" type="file" accept=".svkey,application/octet-stream" />
+            </label>
+            <button id="takeoverBtn" class="btn secondary block" type="button">改用同步目录里的密码库</button>
+          </div>
           <p class="fineprint" id="autoLockHint">空闲后会自动锁定。</p>
         </section>
 
         <section id="vaultView" class="view" hidden>
-          <div class="site-card">
-            <div class="site-avatar" id="siteAvatar">?</div>
-            <div class="site-copy">
-              <div class="site-host" id="siteHost">—</div>
-              <div class="site-mode" id="siteMode"></div>
+  <div class="site-card">
+              <div class="site-avatar" id="siteAvatar">?</div>
+              <div class="site-copy">
+                <div class="site-host" id="siteHost">—</div>
+                <div class="site-mode" id="siteMode"></div>
+              </div>
+              <button id="siteSettingsBtn" class="icon-btn" type="button" title="子域名规则">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="currentColor" d="M4 7h10v2H4V7Zm0 8h4v2H4v-2Zm14-8h2v2h-2V7Zm-6 8h8v2h-8v-2Zm-2-3a2 2 0 1 0 0-4 2 2 0 0 0 0 4Zm6 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z" />
+                </svg>
+              </button>
             </div>
-            <button id="siteSettingsBtn" class="icon-btn" type="button" title="子域名规则">
+
+          
+
+          <div class="popup-tabs" role="tablist" aria-label="弹窗视图">
+            <button class="popup-tab active" type="button" role="tab" id="popupTabSite" aria-controls="popupPanelSite" aria-selected="true" data-popup-tab="site">本站</button>
+            <button class="popup-tab" type="button" role="tab" id="popupTabSearch" aria-controls="popupPanelSearch" aria-selected="false" tabindex="-1" data-popup-tab="search">搜索</button>
+            <button class="popup-tab" type="button" role="tab" id="popupTabTools" aria-controls="popupPanelTools" aria-selected="false" tabindex="-1" data-popup-tab="tools">工具</button>
+          </div>
+
+          <div id="popupPanelSite" class="popup-panel" role="tabpanel" aria-labelledby="popupTabSite" data-popup-panel="site">
+  <div class="actions-row">
+              <button id="addBtn" class="btn primary" type="button">+ 添加账号</button>
+              <button id="manageBtn" class="btn" type="button">管理密码库</button>
+            </div>
+            <p id="autoLockCountdown" class="fineprint auto-lock-countdown" hidden></p>
+          
+  <div id="profileBar" class="profile-bar" hidden>
+              <span>身份资料</span>
+              <select id="profileSelect" aria-label="身份资料模板"></select>
+              <button id="profileFillBtn" class="btn small" type="button">填充</button>
+            </div>
+
+            <div id="syncBanner" class="sync-banner" hidden>
+              <strong>本机已有密码库</strong>
+              <p>可从浏览器 A 同步；需要输入原主密码，当前新密码库为空。</p>
+              <button id="syncPullBtn" class="btn secondary block" type="button">同步本机已有数据</button>
+            </div>
+
+            <div id="pendingList" class="pending-list"></div>
+
+            <div class="section-title" id="siteTitle">
+              <h2 id="siteTitleText">本站账号</h2>
+              <span id="matchCount"></span>
+            </div>
+            <div id="matchList" class="entry-list"></div>
+            <div id="emptyMatches" class="empty" hidden>
+              <div class="empty-icon">◇</div>
+              <p>此网站还没有保存的账号</p>
+              <span>登录一次并保存，或手动添加。</span>
+            </div>
+          
+          </div>
+
+          <div id="popupPanelSearch" class="popup-panel" role="tabpanel" aria-labelledby="popupTabSearch" data-popup-panel="search" hidden>
+  <div class="popup-search">
+              <input id="vaultSearchInput" type="search" placeholder="搜索全库账号…" autocomplete="off" aria-label="搜索全库账号" />
+            </div>
+
+          
+            <p class="fineprint search-hint" id="searchHint">输入关键词搜索全部账号，支持 tag:、folder:、host:、is:weak、is:expired 等语法。</p>
+            <p class="fineprint" id="searchSummary" hidden></p>
+            <div id="searchResults" class="entry-list"></div>
+            <div id="searchEmpty" class="empty" hidden>
+              <div class="empty-icon">◇</div>
+              <p>没有匹配的账号</p>
+              <span>试试更短的关键词，或检查筛选语法。</span>
+            </div>
+          </div>
+
+          <div id="popupPanelTools" class="popup-panel" role="tabpanel" aria-labelledby="popupTabTools" data-popup-panel="tools" hidden>
+  <div class="quick-gen" id="quickGen">
+              <div class="quick-gen-head">
+                <span>快速生成密码</span>
+                <small>直接生成并复制，无需打开二级页面</small>
+              </div>
+              <div class="quick-gen-row">
+                <code id="quickGenOutput">—</code>
+                <button id="quickGenRefresh" class="btn small" type="button">换一个</button>
+                <button id="quickGenCopy" class="btn primary small" type="button">复制</button>
+              </div>
+              <div class="quick-gen-options">
+                <label class="quick-gen-length"><span>长度</span><input id="quickGenLength" type="number" min="8" max="128" step="1" value="20" /></label>
+                <label class="check"><input id="quickGenUpper" type="checkbox" checked /><span>A–Z</span></label>
+                <label class="check"><input id="quickGenLower" type="checkbox" checked /><span>a–z</span></label>
+                <label class="check"><input id="quickGenDigits" type="checkbox" checked /><span>0–9</span></label>
+                <label class="check"><input id="quickGenSymbols" type="checkbox" checked /><span>!@#$</span></label>
+                <label class="check"><input id="quickGenReadable" type="checkbox" checked /><span>易读</span></label>
+              </div>
+            </div>
+
+          
+            <button id="openGeneratorBtn" class="btn subtle block tools-link" type="button">打开完整密码生成器</button>
+          </div>
+
+  <div class="privacy-note">
               <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path fill="currentColor" d="M4 7h10v2H4V7Zm0 8h4v2H4v-2Zm14-8h2v2h-2V7Zm-6 8h8v2h-8v-2Zm-2-3a2 2 0 1 0 0-4 2 2 0 0 0 0 4Zm6 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z" />
+                <path fill="currentColor" d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3Zm0 5a3 3 0 1 1 0 6 3 3 0 0 1 0-6Zm0 12.8c-2.2-.8-4-2.9-4.7-5.3.7-.8 1.7-1.3 2.7-1.5a5.5 5.5 0 0 0 4 0c1 .2 2 .7 2.7 1.5-.7 2.4-2.5 4.5-4.7 5.3Z" />
               </svg>
-            </button>
-          </div>
-
-          <div class="actions-row">
-            <button id="addBtn" class="btn primary" type="button">+ 添加账号</button>
-            <button id="manageBtn" class="btn" type="button">管理密码库</button>
-          </div>
-
-          <div class="quick-gen" id="quickGen">
-            <div class="quick-gen-head">
-              <span>快速生成密码</span>
-              <small>直接生成并复制，无需打开二级页面</small>
+              <span>数据只保存在本机，不上传、不联网</span>
+              <button id="clearClipboardBtn" class="privacy-link" type="button">清除剪贴板</button>
             </div>
-            <div class="quick-gen-row">
-              <code id="quickGenOutput">—</code>
-              <button id="quickGenRefresh" class="btn small" type="button">换一个</button>
-              <button id="quickGenCopy" class="btn primary small" type="button">复制</button>
-            </div>
-            <div class="quick-gen-options">
-              <label class="quick-gen-length"><span>长度</span><input id="quickGenLength" type="number" min="8" max="128" step="1" value="20" /></label>
-              <label class="check"><input id="quickGenUpper" type="checkbox" checked /><span>A–Z</span></label>
-              <label class="check"><input id="quickGenLower" type="checkbox" checked /><span>a–z</span></label>
-              <label class="check"><input id="quickGenDigits" type="checkbox" checked /><span>0–9</span></label>
-              <label class="check"><input id="quickGenSymbols" type="checkbox" checked /><span>!@#$</span></label>
-              <label class="check"><input id="quickGenReadable" type="checkbox" checked /><span>易读</span></label>
-            </div>
-          </div>
-
-          <div id="profileBar" class="profile-bar" hidden>
-            <span>身份资料</span>
-            <select id="profileSelect" aria-label="身份资料模板"></select>
-            <button id="profileFillBtn" class="btn small" type="button">填充</button>
-          </div>
-
-          <div id="syncBanner" class="sync-banner" hidden>
-            <strong>本机已有密码库</strong>
-            <p>可从浏览器 A 同步；需要输入原主密码，当前新密码库为空。</p>
-            <button id="syncPullBtn" class="btn secondary block" type="button">同步本机已有数据</button>
-          </div>
-
-          <div id="pendingList" class="pending-list"></div>
-
-          <div class="section-title" id="siteTitle">
-            <h2 id="siteTitleText">本站账号</h2>
-            <span id="matchCount"></span>
-          </div>
-          <div id="matchList" class="entry-list"></div>
-          <div id="emptyMatches" class="empty" hidden>
-            <div class="empty-icon">◇</div>
-            <p>此网站还没有保存的账号</p>
-            <span>登录一次并保存，或手动添加。</span>
-          </div>
-
-          <div class="privacy-note">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path fill="currentColor" d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3Zm0 5a3 3 0 1 1 0 6 3 3 0 0 1 0-6Zm0 12.8c-2.2-.8-4-2.9-4.7-5.3.7-.8 1.7-1.3 2.7-1.5a5.5 5.5 0 0 0 4 0c1 .2 2 .7 2.7 1.5-.7 2.4-2.5 4.5-4.7 5.3Z" />
-            </svg>
-            <span>数据只保存在本机，不上传、不联网</span>
-            <button id="clearClipboardBtn" class="privacy-link" type="button">清除剪贴板</button>
-          </div>
         </section>
+
       </main>
 
       <div id="toast" class="toast" hidden></div>
     </div>
+
+    <dialog id="reauthDialog" class="dialog">
+      <div class="dialog-head">
+        <h3>再次验证主密码</h3>
+        <button id="reauthClose" class="icon-btn" type="button" aria-label="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <p class="fineprint">该账号已开启敏感操作保护，验证后 5 分钟内可查看和填充。</p>
+        <label class="field">
+          <span>主密码</span>
+          <input id="reauthPassword" type="password" autocomplete="current-password" placeholder="输入主密码" />
+        </label>
+        <p class="form-error" id="reauthError" hidden></p>
+      </div>
+      <div class="dialog-actions">
+        <button id="reauthCancel" class="btn" type="button">取消</button>
+        <button id="reauthConfirm" class="btn primary" type="button">验证</button>
+      </div>
+    </dialog>
 
     <dialog id="entryDialog" class="dialog">
       <div class="dialog-head">
@@ -258,6 +319,27 @@
           <span>备注（可选）</span>
           <textarea id="entryNotes" rows="2" placeholder="仅保存在本机"></textarea>
         </label>
+        <details class="popup-advanced">
+          <summary>高级字段（其他网址、文件夹、标签、TOTP）</summary>
+          <label class="field">
+            <span>其他网址（每行一个）</span>
+            <textarea id="entryUrls" rows="2" placeholder="https://example.com/login"></textarea>
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>文件夹</span>
+              <input id="entryFolder" type="text" autocomplete="off" placeholder="例如：工作" />
+            </label>
+            <label class="field">
+              <span>标签（逗号分隔）</span>
+              <input id="entryTags" type="text" autocomplete="off" placeholder="例如：邮箱, 工作" />
+            </label>
+          </div>
+          <label class="field">
+            <span>TOTP 密钥（Base32 或 otpauth 链接）</span>
+            <input id="entryTotp" type="text" autocomplete="off" placeholder="JBSWY3DPEHPK3PXP" />
+          </label>
+        </details>
         <p class="form-error" id="entryError" hidden></p>
       </div>
       <div class="dialog-actions">

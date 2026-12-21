@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # Run the E2E suites sequentially and summarise pass/fail.
 cd "$(dirname "$0")/.." || exit 1
-export PATH="C:/Users/Administrator/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin:$PATH"
+# Node must be on PATH; fall back to the bundled runtime when it is not.
+if ! command -v node >/dev/null 2>&1; then
+  for candidate in \
+    "$HOME/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin" \
+    "C:/Program Files/nodejs" \
+    "/c/Program Files/nodejs"; do
+    [ -x "$candidate/node.exe" ] && export PATH="$candidate:$PATH" && break
+  done
+fi
+command -v node >/dev/null 2>&1 || { echo "node not found on PATH; install Node.js 20+ first" >&2; exit 1; }
 
 TESTS=(
   test-keyfile-export-e2e
@@ -19,6 +28,7 @@ TESTS=(
   test-save-prompt-e2e
   test-copy-e2e
   test-import-e2e
+  test-csv-import-e2e
   test-kdbx-e2e
   test-psl-e2e
   test-device-unlock-e2e
@@ -27,6 +37,9 @@ TESTS=(
   test-vaults-e2e
   test-vault-sync-e2e
   test-sync-e2e
+  test-sync-identity-e2e test-sync-takeover-e2e
+  test-sync-datadir-e2e
+  test-options-cpu-e2e
   test-sync-triggers-e2e
   test-sync-center-e2e
   test-webdav-backup-e2e

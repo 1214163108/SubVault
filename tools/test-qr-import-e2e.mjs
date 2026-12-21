@@ -118,8 +118,9 @@ try {
   await options.waitForSelector('#gate', { state: 'hidden', timeout: 15000 });
   await options.evaluate(() => { const shield = document.querySelector('#privacyShield'); if (shield) shield.hidden = true; });
 
-  checks.jsQrLoaded = await options.evaluate(() => typeof window.jsQR === 'function');
   // Force the jsQR fallback even when this Chromium ships BarcodeDetector.
+  // The vendor bundle is loaded on demand (first QR decode), so it is not
+  // expected to be present before the import starts.
   await options.evaluate(() => { delete window.BarcodeDetector; });
   checks.barcodeDetectorRemoved = await options.evaluate(() => !('BarcodeDetector' in window));
 
@@ -127,6 +128,7 @@ try {
   await options.waitForSelector('#entryDialog[open]');
   await options.setInputFiles('#entryTotpQrFile', qrPath);
   checks.hint = await waitForHint(options, '已识别');
+  checks.jsQrLoaded = await options.evaluate(() => typeof window.jsQR === 'function');
   checks.totpValue = await options.inputValue('#entryTotp');
   checks.parsedOk = checks.totpValue === URI;
 

@@ -16,21 +16,37 @@ import {
   parseHttpUrl,
   suggestBaseDomain,
 } from '../lib/domain.js';
-import { generatePassword } from '../lib/generator.js';
+import { generatePassphrase, generatePassword } from '../lib/generator.js';
 import { passwordStrength } from '../lib/crypto.js';
 import { evaluateMasterPassword } from '../lib/strength.js';
-import { applyI18n, installI18n, setUiLanguage } from '../lib/i18n.js';
+import {
+  applyI18n,
+  installI18n,
+  isEnglish,
+  loadI18nDictionary,
+  setUiLanguage,
+} from '../lib/i18n.js';
+import { classifyNotice, notifyEnabled } from '../lib/notify.js';
 import { installPrivacyShield } from '../lib/privacy.js';
 import { assertDeviceCredential, describeVerificationError } from '../lib/webauthn.js';
 
 const $ = (id) => document.getElementById(id);
-const toast = makeToast($('toast'));
+const baseToast = makeToast($('toast'));
+// Notification categories are configured in Settings → 提示消息. Hidden notices never block the action itself.
+function toast(message, optionsOrDetail = {}, maybeOptions = {}) {
+  const options = optionsOrDetail && typeof optionsOrDetail === 'object' ? optionsOrDetail : maybeOptions || {};
+  const detail = typeof optionsOrDetail === 'string' ? optionsOrDetail : '';
+  const category = options.category || classifyNotice(message, detail);
+  if (!notifyEnabled(state.settings, category)) return;
+  baseToast(message, optionsOrDetail, maybeOptions);
+}
 
 const ICON = {
   key: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M14.5 3a6.5 6.5 0 0 0-6.2 8.5L3 16.8V21h4.2l1.2-1.2v-2.3h2.3l1.2-1.2V15l1.4-.7A6.5 6.5 0 1 0 14.5 3Zm2.4 4.6a1.7 1.7 0 1 1 0 3.4 1.7 1.7 0 0 1 0-3.4Z"/></svg>',
   copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M8 3h9a3 3 0 0 1 3 3v11h-2V6a1 1 0 0 0-1-1H8V3Zm-2 4h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Zm0 2v10h9V9H6Z"/></svg>',
   user: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 12a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9Zm0 2c-4.2 0-7.5 2.1-7.5 4.8V21h15v-2.2C19.5 16.1 16.2 14 12 14Z"/></svg>',
   totp: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Zm0 18a8 8 0 1 1 8-8 8 8 0 0 1-8 8Zm1-13h-2v6l5 3 .9-1.6-3.9-2.3Z"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 20h4.2l10.9-10.9a1.5 1.5 0 0 0 0-2.1l-2.1-2.1a1.5 1.5 0 0 0-2.1 0L4 15.8V20Zm2-3.6 9.9-9.9 1.6 1.6L7.6 18H6v-1.6Z"/></svg>',
 };
 
 const state = {
@@ -55,6 +71,14 @@ const state = {
   totpCounter: 0,
   totpUsername: '',
   totpTimer: 0,
+  lastActivity: 0,
+  autoLockTimer: 0,
+  searchQuery: '',
+  searchResults: [],
+  searchTotal: 0,
+  searchTimer: 0,
+  reauthResolve: null,
+  popupTab: 'site',
 };
 
 const views = {
@@ -70,6 +94,66 @@ function setView(name) {
   }
   document.body.dataset.view = name;
   document.querySelector('.app')?.classList.toggle('is-vault', name === 'vault');
+  renderAutoLockCountdown();
+}
+
+const POPUP_TABS = ['site', 'search', 'tools'];
+
+function popupTabFromHash() {
+  const raw = String(location.hash || '').replace(/^#/, '').trim();
+  return POPUP_TABS.includes(raw) ? raw : 'site';
+}
+
+/** Switch the popup's main tab; keeps the tab in the URL hash so refreshes stick. */
+function selectPopupTab(tab, { focus = false, updateHash = true } = {}) {
+  const next = POPUP_TABS.includes(tab) ? tab : 'site';
+  state.popupTab = next;
+  for (const button of document.querySelectorAll('.popup-tab')) {
+    const active = button.dataset.popupTab === next;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-selected', active ? 'true' : 'false');
+    button.tabIndex = active ? 0 : -1;
+    if (active && focus) button.focus();
+  }
+  for (const panel of document.querySelectorAll('.popup-panel')) {
+    panel.hidden = panel.dataset.popupPanel !== next;
+  }
+  if (updateHash) {
+    try {
+      history.replaceState(null, '', next === 'site' ? location.pathname + location.search : '#' + next);
+    } catch {
+      /* hash sync is cosmetic */
+    }
+  }
+  if (next === 'search') $('vaultSearchInput')?.focus();
+  return next;
+}
+
+/** Live "locks in mm:ss" hint for the unlocked view; 0 disables auto-lock. */
+function renderAutoLockCountdown() {
+  const element = $('autoLockCountdown');
+  if (!element) return;
+  if (!state.initialized || state.locked || document.body.dataset.view !== 'vault') {
+    element.hidden = true;
+    return;
+  }
+  const minutes = Number(state.settings?.autoLockMinutes);
+  if (!Number.isFinite(minutes) || minutes <= 0) {
+    element.hidden = false;
+    element.textContent = '自动锁定已关闭';
+    return;
+  }
+  const remaining = (state.lastActivity || 0) + minutes * 60000 - Date.now();
+  if (remaining <= 0) {
+    element.hidden = false;
+    element.textContent = '即将自动锁定…';
+    return;
+  }
+  const seconds = Math.ceil(remaining / 1000);
+  const mm = Math.floor(seconds / 60);
+  const ss = String(seconds % 60).padStart(2, '0');
+  element.hidden = false;
+  element.textContent = `空闲 ${mm}:${ss} 后自动锁定`;
 }
 
 function applyTheme(theme = 'system') {
@@ -189,6 +273,8 @@ async function init() {
   await refresh();
   clearInterval(state.rowOtpTimer);
   state.rowOtpTimer = setInterval(() => void updateRowOtps(), 1000);
+  clearInterval(state.autoLockTimer);
+  state.autoLockTimer = setInterval(renderAutoLockCountdown, 1000);
 }
 
 async function refresh() {
@@ -206,7 +292,9 @@ async function refresh() {
   state.initialized = Boolean(result.initialized);
   state.locked = Boolean(result.locked);
   state.settings = result.settings || {};
+  state.lastActivity = Number(result.lastActivity) || 0;
   setUiLanguage(state.settings.uiLanguage || 'auto');
+  if (isEnglish()) await loadI18nDictionary();
   applyI18n(document.body);
   applyAppearance(state.settings);
   applyQuickGenOptions();
@@ -233,6 +321,7 @@ async function refresh() {
         : '浏览器关闭前保持解锁；主密码只在本机使用。';
     setError($('unlockError'), '');
     $('unlockPassword').focus();
+    void detectPopupTakeover();
     return;
   }
 
@@ -245,6 +334,39 @@ async function refresh() {
   renderVault();
   void refreshProfiles();
   setView('vault');
+  selectPopupTab(popupTabFromHash(), { updateHash: false });
+}
+
+/**
+ * Offer to adopt the vault that another browser published to the host. Without
+ * this entry an existing local vault has no way to reach the other one, and the
+ * two silently stay separate.
+ */
+async function detectPopupTakeover() {
+  const box = $('takeoverBox');
+  if (!box) return;
+  const info = await send('SV_SYNC_REMOTE_INFO');
+  box.hidden = !(info?.ok && info.exists && info.differs);
+  if ($('takeoverKeyFileRow')) $('takeoverKeyFileRow').hidden = !info?.remoteKeyFile;
+}
+
+async function takeoverPopupVault() {
+  const password = window.prompt(
+    '输入同步目录里那个密码库的主密码。\n\n当前本机密码库会被替换，替换前会自动保留一份快照。',
+  );
+  if (!password) return;
+  const file = $('takeoverKeyFile')?.files?.[0];
+  const keyFileBase64 = file ? await readFileBase64(file) : '';
+  const button = $('takeoverBtn');
+  if (button) button.disabled = true;
+  const result = await send('SV_SYNC_TAKEOVER', { password, keyFileBase64 });
+  if (button) button.disabled = false;
+  if (!result.ok) {
+    setError($('unlockError'), result.error || '替换失败');
+    return;
+  }
+  setError($('unlockError'), '');
+  await refresh();
 }
 
 async function detectPopupImport() {
@@ -394,7 +516,16 @@ function applyQuickGenOptions() {
 
 function quickGenerate() {
   const options = currentQuickOptions();
-  const value = generatePassword(options);
+  const generatorOptions = state.settings?.generatorOptions || {};
+  const value =
+    generatorOptions.mode === 'passphrase'
+      ? generatePassphrase({
+          words: generatorOptions.words,
+          separator: generatorOptions.separator,
+          capitalize: generatorOptions.capitalize,
+          includeNumber: generatorOptions.includeNumber,
+        })
+      : generatePassword(options);
   state.quickPassword = value;
   if ($('quickGenOutput')) $('quickGenOutput').textContent = value;
 }
@@ -496,6 +627,7 @@ function renderVault() {
   void updateRowOtps(true);
   renderPending();
   renderMatches();
+  renderSearchResults();
 }
 
 function renderPending() {
@@ -538,91 +670,145 @@ function renderPending() {
   }
 }
 
+function buildEntryRow(entry, { showHost = false } = {}) {
+  const row = document.createElement('div');
+  row.className = 'entry-row';
+
+  const avatar = document.createElement('div');
+  avatar.className = 'entry-avatar';
+  avatar.textContent =
+    (entry.username || entry.title || entry.host || '?').trim().charAt(0).toUpperCase() || '?';
+  const icon = faviconUrl(entry.host, 32);
+  if (icon) {
+    const img = document.createElement('img');
+    img.className = 'entry-favicon';
+    img.alt = '';
+    img.referrerPolicy = 'no-referrer';
+    img.addEventListener('load', () => avatar.classList.add('has-favicon'));
+    img.addEventListener('error', () => img.remove());
+    img.src = icon;
+    avatar.appendChild(img);
+  }
+
+  const body = document.createElement('div');
+  body.className = 'entry-body';
+  const user = document.createElement('div');
+  user.className = 'entry-user';
+  user.textContent = entry.username || entry.title || '未填写账号';
+  const meta = document.createElement('div');
+  meta.className = 'entry-meta';
+  const bits = [];
+  if (showHost && entry.host) bits.push(entry.host);
+  // The site is already shown in the header; only surface a custom title that
+  // adds information beyond the host and the username.
+  const customTitle = entry.title && entry.title !== entry.host && entry.title !== user.textContent;
+  if (customTitle) bits.push(entry.title);
+  if (entry.expiry === 'expired') bits.push('已过期');
+  else if (entry.expiry === 'expiring') bits.push('即将到期');
+  if (entry.requireReauth) bits.push('需二次验证');
+  bits.push(`记录于 ${formatDateTime(entry.passwordChangedAt)}`);
+  meta.textContent = bits.join(' · ');
+  body.append(user, meta);
+  if (entry.hasTotp) {
+    const otp = document.createElement('div');
+    otp.className = 'entry-otp';
+    const code = document.createElement('strong');
+    code.dataset.otpCode = entry.id;
+    code.textContent = '------';
+    const metaOtp = document.createElement('span');
+    metaOtp.dataset.otpMeta = entry.id;
+    metaOtp.textContent = '';
+    const copyOtp = document.createElement('button');
+    copyOtp.type = 'button';
+    copyOtp.className = 'entry-otp-copy';
+    copyOtp.title = '复制动态码';
+    copyOtp.textContent = '复制';
+    copyOtp.addEventListener('click', (event) => {
+      event.stopPropagation();
+      void copyRowOtp(entry.id);
+    });
+    otp.append(code, metaOtp, copyOtp);
+    body.appendChild(otp);
+  }
+
+  const actions = document.createElement('div');
+  actions.className = 'entry-actions';
+  const fill = iconButton(ICON.key, '填充到当前页面', 'fill');
+  fill.disabled = !state.tabId || !state.host;
+  fill.addEventListener('click', () => void fillEntry(entry.id));
+  const copyUser = iconButton(ICON.user, '复制用户名');
+  copyUser.addEventListener('click', () => void copyValue(entry.username, '用户名已复制'));
+  const copyPasswordButton = iconButton(ICON.copy, '复制密码');
+  copyPasswordButton.addEventListener('click', () => {
+    try {
+      void copyEntryPassword(entry.id).catch((error) => {
+        toast(error?.message || '复制密码失败', { error: true });
+      });
+    } catch (error) {
+      toast(error?.message || '复制密码失败', { error: true });
+    }
+  });
+  const edit = iconButton(ICON.edit, '在设置页编辑');
+  edit.addEventListener('click', () => openOptions(`#edit=${encodeURIComponent(entry.id)}`));
+  actions.append(fill, copyUser, copyPasswordButton, edit);
+
+  row.append(avatar, body, actions);
+  return row;
+}
+
 function renderMatches() {
   const container = $('matchList');
   container.replaceChildren();
   const rows = state.matches;
   $('emptyMatches').hidden = rows.length > 0 || !state.host;
 
-  for (const entry of rows) {
-    const row = document.createElement('div');
-    row.className = 'entry-row';
+  for (const entry of rows) container.appendChild(buildEntryRow(entry));
+}
 
-    const avatar = document.createElement('div');
-    avatar.className = 'entry-avatar';
-    avatar.textContent =
-      (entry.username || entry.title || entry.host || '?').trim().charAt(0).toUpperCase() || '?';
-    const icon = faviconUrl(entry.host, 32);
-    if (icon) {
-      const img = document.createElement('img');
-      img.className = 'entry-favicon';
-      img.alt = '';
-      img.referrerPolicy = 'no-referrer';
-      img.addEventListener('load', () => avatar.classList.add('has-favicon'));
-      img.addEventListener('error', () => img.remove());
-      img.src = icon;
-      avatar.appendChild(img);
-    }
-
-    const body = document.createElement('div');
-    body.className = 'entry-body';
-    const user = document.createElement('div');
-    user.className = 'entry-user';
-    user.textContent = entry.username || entry.title || '未填写账号';
-    const meta = document.createElement('div');
-    meta.className = 'entry-meta';
-    const bits = [];
-    // The site is already shown in the header; only surface a custom title that
-    // adds information beyond the host and the username.
-    const customTitle = entry.title && entry.title !== entry.host && entry.title !== user.textContent;
-    if (customTitle) bits.push(entry.title);
-    bits.push(`记录于 ${formatDateTime(entry.passwordChangedAt)}`);
-    meta.textContent = bits.join(' · ');
-    body.append(user, meta);
-    if (entry.hasTotp) {
-      const otp = document.createElement('div');
-      otp.className = 'entry-otp';
-      const code = document.createElement('strong');
-      code.dataset.otpCode = entry.id;
-      code.textContent = '------';
-      const metaOtp = document.createElement('span');
-      metaOtp.dataset.otpMeta = entry.id;
-      metaOtp.textContent = '';
-      const copyOtp = document.createElement('button');
-      copyOtp.type = 'button';
-      copyOtp.className = 'entry-otp-copy';
-      copyOtp.title = '复制动态码';
-      copyOtp.textContent = '复制';
-      copyOtp.addEventListener('click', (event) => {
-        event.stopPropagation();
-        void copyRowOtp(entry.id);
-      });
-      otp.append(code, metaOtp, copyOtp);
-      body.appendChild(otp);
-    }
-
-    const actions = document.createElement('div');
-    actions.className = 'entry-actions';
-    const fill = iconButton(ICON.key, '填充到当前页面', 'fill');
-    fill.disabled = !state.tabId || !state.host;
-    fill.addEventListener('click', () => void fillEntry(entry.id));
-    const copyUser = iconButton(ICON.user, '复制用户名');
-    copyUser.addEventListener('click', () => void copyValue(entry.username, '用户名已复制'));
-    const copyPasswordButton = iconButton(ICON.copy, '复制密码');
-    copyPasswordButton.addEventListener('click', () => {
-      try {
-        void copyEntryPassword(entry.id).catch((error) => {
-          toast(error?.message || '复制密码失败', { error: true });
-        });
-      } catch (error) {
-        toast(error?.message || '复制密码失败', { error: true });
-      }
-    });
-    actions.append(fill, copyUser, copyPasswordButton);
-
-    row.append(avatar, body, actions);
-    container.appendChild(row);
+function renderSearchResults() {
+  const container = $('searchResults');
+  if (!container) return;
+  container.replaceChildren();
+  const query = state.searchQuery.trim();
+  const active = Boolean(query);
+  const hint = $('searchHint');
+  if (hint) hint.hidden = active;
+  const summary = $('searchSummary');
+  if (summary) {
+    summary.hidden = !active;
+    summary.textContent = active ? `${state.searchTotal} 个结果` : '';
   }
+  container.hidden = !active;
+  $('searchEmpty').hidden = !active || state.searchResults.length > 0;
+  if (!active) return;
+  for (const entry of state.searchResults) {
+    container.appendChild(buildEntryRow(entry, { showHost: true }));
+  }
+}
+
+let searchSeq = 0;
+
+async function runSearch() {
+  const query = ($('vaultSearchInput')?.value || '').trim();
+  state.searchQuery = query;
+  if (!query) {
+    state.searchResults = [];
+    state.searchTotal = 0;
+    renderSearchResults();
+    return;
+  }
+  const seq = ++searchSeq;
+  const result = await send('SV_SEARCH_ENTRIES', { query, limit: 50 });
+  if (seq !== searchSeq) return;
+  if (!result.ok) {
+    state.searchResults = [];
+    state.searchTotal = 0;
+    toast(result.error || '搜索失败', { error: true });
+  } else {
+    state.searchResults = Array.isArray(result.entries) ? result.entries : [];
+    state.searchTotal = Number(result.total) || state.searchResults.length;
+  }
+  renderSearchResults();
 }
 
 function updatePopupTotpProgress() {
@@ -765,20 +951,26 @@ async function fillEntry(id) {
     return;
   }
   try {
-    const result = await new Promise((resolve) => {
-      chrome.tabs.sendMessage(state.tabId, { type: 'SV_FILL_BY_ID', id }, (response) => {
-        if (chrome.runtime.lastError) {
-          resolve({ ok: false, error: chrome.runtime.lastError.message });
-          return;
-        }
-        resolve(response || { ok: false });
-      });
-    });
+    const result = await withReauthRetry(
+      () =>
+        new Promise((resolve) => {
+          chrome.tabs.sendMessage(state.tabId, { type: 'SV_FILL_BY_ID', id }, (response) => {
+            if (chrome.runtime.lastError) {
+              resolve({ ok: false, error: chrome.runtime.lastError.message });
+              return;
+            }
+            resolve(response || { ok: false });
+          });
+        }),
+    );
     if (!result.ok) {
+      if (result.cancelled) return;
       toast(result.error || '填充失败，请刷新页面后重试', { error: true });
       return;
     }
-    const entry = state.matches.find((item) => item.id === id);
+    const entry =
+      state.matches.find((item) => item.id === id) ||
+      state.searchResults.find((item) => item.id === id);
     toast(entry?.username || entry?.title || '当前账号', '已填入账号');
     setTimeout(() => window.close(), 320);
   } catch (error) {
@@ -786,10 +978,58 @@ async function fillEntry(id) {
   }
 }
 
+function requestReauth() {
+  return new Promise((resolve) => {
+    state.reauthResolve = resolve;
+    $('reauthPassword').value = '';
+    setError($('reauthError'), '');
+    $('reauthDialog').showModal();
+    setTimeout(() => $('reauthPassword').focus(), 40);
+  });
+}
+
+function settleReauth(ok) {
+  const resolve = state.reauthResolve;
+  state.reauthResolve = null;
+  if ($('reauthDialog').open) $('reauthDialog').close();
+  if (resolve) resolve(ok);
+}
+
+async function confirmReauth() {
+  const password = $('reauthPassword').value;
+  if (!password) {
+    setError($('reauthError'), '请输入主密码');
+    return;
+  }
+  const button = $('reauthConfirm');
+  setBusy(button, true, '验证中…');
+  const result = await send('SV_REAUTH', { password });
+  setBusy(button, false);
+  if (!result.ok) {
+    setError($('reauthError'), result.error || '主密码验证失败');
+    $('reauthPassword').select();
+    return;
+  }
+  $('reauthPassword').value = '';
+  settleReauth(true);
+}
+
+/** Retry once after re-verifying the master password when a sensitive entry demands it. */
+async function withReauthRetry(action) {
+  let result = await action();
+  if (!result?.ok && /二次验证|验证主密码/.test(result?.error || '')) {
+    const verified = await requestReauth();
+    if (!verified) return { ok: false, cancelled: true };
+    result = await action();
+  }
+  return result;
+}
+
 async function copyEntryPassword(id) {
   try {
-    const result = await send('SV_GET_SECRET', { id });
+    const result = await withReauthRetry(() => send('SV_GET_SECRET', { id }));
     if (!result.ok) {
+      if (result.cancelled) return;
       toast(result.error || '无法读取密码', { error: true });
       return;
     }
@@ -841,10 +1081,20 @@ function openEntryDialog() {
   $('entryPassword').type = 'password';
   $('entryReveal').textContent = '显示';
   $('entryNotes').value = '';
+  if ($('entryUrls')) $('entryUrls').value = '';
+  if ($('entryFolder')) $('entryFolder').value = '';
+  if ($('entryTags')) $('entryTags').value = '';
+  if ($('entryTotp')) $('entryTotp').value = '';
   updateStrength($('entryPassword'), $('entryStrengthBar'), $('entryStrengthText'));
   updateEntryPolicyHint();
   $('entryDialog').showModal();
   setTimeout(() => {
+    // Do not steal focus if the user (or an autofill/automation) already moved
+    // into a field of this dialog during the first frames after it opened.
+    const dialog = $('entryDialog');
+    if (!dialog.open) return;
+    const active = document.activeElement;
+    if (active && active !== dialog && dialog.contains(active) && active.tagName === 'INPUT') return;
     if (state.host) $('entryUsername').focus();
     else $('entryHost').focus();
   }, 40);
@@ -875,6 +1125,13 @@ async function saveEntry() {
       username: $('entryUsername').value.trim(),
       password,
       notes: $('entryNotes').value,
+      urls: ($('entryUrls')?.value || '')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean),
+      folder: $('entryFolder')?.value.trim() || '',
+      tags: $('entryTags')?.value || '',
+      totpSecret: $('entryTotp')?.value.trim() || '',
       url: parsedHost?.href || `https://${host}${port ? `:${port}` : ''}/`,
     },
   });
@@ -978,7 +1235,13 @@ async function refreshDeviceUnlock(result = null) {
   const hint = $('deviceUnlockHint');
   if (!row) return;
   const vaultId = $('unlockVaultSelect')?.value || result?.activeVaultId || '';
-  const status = await send('SV_DEVICE_STATUS', { vaultId });
+  let status = await send('SV_DEVICE_STATUS', { vaultId });
+  // The native host may still be starting on the first call after a lock;
+  // retry briefly so the device-unlock entry does not stay hidden by a cold start.
+  for (let attempt = 0; attempt < 2 && !(status && status.ok); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    status = await send('SV_DEVICE_STATUS', { vaultId });
+  }
   const available = Boolean(status.ok && status.supported && status.exists);
   const ready = Boolean(available && status.credentialId && !status.needsHello);
   row.hidden = !available;
@@ -1097,6 +1360,8 @@ function bindEvents() {
   });
 
   $('setupBtn').addEventListener('click', () => void setupVault());
+  $('takeoverBtn')?.addEventListener('click', () => void takeoverPopupVault());
+
   $('syncImportChoose').addEventListener('click', () => {
     $('syncImportPrompt').hidden = true;
     $('syncImportForm').hidden = false;
@@ -1150,6 +1415,10 @@ function bindEvents() {
   $('entryDialog').addEventListener('close', () => {
     $('entryPassword').value = '';
     $('entryNotes').value = '';
+    if ($('entryUrls')) $('entryUrls').value = '';
+    if ($('entryTotp')) $('entryTotp').value = '';
+    if ($('entryFolder')) $('entryFolder').value = '';
+    if ($('entryTags')) $('entryTags').value = '';
     $('entryPassword').type = 'password';
     $('entryReveal').textContent = '显示';
   });
@@ -1159,7 +1428,16 @@ function bindEvents() {
     updateStrength($('entryPassword'), $('entryStrengthBar'), $('entryStrengthText'));
   });
   $('entryGenerate').addEventListener('click', () => {
-    $('entryPassword').value = generatePassword({ length: 20 });
+    const generatorOptions = state.settings?.generatorOptions || {};
+    $('entryPassword').value =
+      generatorOptions.mode === 'passphrase'
+        ? generatePassphrase({
+            words: generatorOptions.words,
+            separator: generatorOptions.separator,
+            capitalize: generatorOptions.capitalize,
+            includeNumber: generatorOptions.includeNumber,
+          })
+        : generatePassword({ ...generatorOptions, length: Number(generatorOptions.length) || 20 });
     $('entryPassword').type = 'text';
     $('entryReveal').textContent = '隐藏';
     updateStrength($('entryPassword'), $('entryStrengthBar'), $('entryStrengthText'));
@@ -1175,6 +1453,45 @@ function bindEvents() {
       event.preventDefault();
       void saveEntry();
     }
+  });
+
+  $('vaultSearchInput')?.addEventListener('input', () => {
+    clearTimeout(state.searchTimer);
+    state.searchTimer = setTimeout(() => void runSearch(), 120);
+  });
+  $('vaultSearchInput')?.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      $('vaultSearchInput').value = '';
+      void runSearch();
+    }
+  });
+  for (const button of document.querySelectorAll('.popup-tab')) {
+    button.addEventListener('click', () => selectPopupTab(button.dataset.popupTab));
+    button.addEventListener('keydown', (event) => {
+      const tabs = POPUP_TABS;
+      const index = tabs.indexOf(state.popupTab);
+      let next = -1;
+      if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+      else if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = tabs.length - 1;
+      if (next < 0) return;
+      event.preventDefault();
+      selectPopupTab(tabs[next], { focus: true });
+    });
+  }
+  $('openGeneratorBtn')?.addEventListener('click', () => openOptions('#fill/generator'));
+  window.addEventListener('hashchange', () => selectPopupTab(popupTabFromHash(), { updateHash: false }));
+  $('reauthConfirm')?.addEventListener('click', () => void confirmReauth());
+  $('reauthCancel')?.addEventListener('click', () => settleReauth(false));
+  $('reauthClose')?.addEventListener('click', () => settleReauth(false));
+  $('reauthDialog')?.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    settleReauth(false);
+  });
+  $('reauthPassword')?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') void confirmReauth();
   });
 }
 
