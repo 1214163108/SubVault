@@ -6557,14 +6557,14 @@ chrome.commands.onCommand.addListener((command) => {
     })();
     return;
   }
-  if (command !== 'fill-login' && command !== 'fill-password' && command !== 'fill-totp') return;
+  if (command !== 'fill-login' && command !== 'fill-password' && command !== 'fill-username' && command !== 'fill-totp') return;
   void (async () => {
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (tab?.id) {
         await chrome.tabs.sendMessage(tab.id, {
           type: 'SV_FILL_SHORTCUT',
-          mode: command === 'fill-password' ? 'password' : command === 'fill-totp' ? 'totp' : 'login',
+          mode: command === 'fill-password' ? 'password' : command === 'fill-username' ? 'username' : command === 'fill-totp' ? 'totp' : 'login',
         });
       }
     } catch {

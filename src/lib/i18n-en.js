@@ -1248,4 +1248,8 @@ export const EN = {
   "登录框位于 iframe 中，请确认所属网站可信": "The login form is inside an iframe — make sure the site is trustworthy.",
   "此网站与已保存的": "This site looks very similar to the saved",
   "非常相似，请确认不是仿冒站点": ". Make sure it is not a look-alike site.",
+  "页面加载自动填充白名单": "Page-load autofill allowlist",
+  "留空 = 对所有网站生效；添加后只在这些域名及其子域生效。": "Empty = applies to all websites; once added, only these domains and their subdomains are affected.",
+  "添加域名": "Add domain",
+  "白名单为空：对所有网站生效。": "Allowlist is empty: applies to all websites.",
 };

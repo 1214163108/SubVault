@@ -273,6 +273,22 @@
               <input id="autoFillOnPageLoadToggle" type="checkbox" data-setting="autoFillOnPageLoad" />
               <span class="switch"></span>
             </label>
+            <div id="autoFillHostsBox">
+              <div class="card-head">
+                <div>
+                  <h2>页面加载自动填充白名单</h2>
+                  <p>留空 = 对所有网站生效；添加后只在这些域名及其子域生效。</p>
+                </div>
+                <span id="autoFillHostsCount" class="tag">0 个</span>
+              </div>
+              <form id="autoFillHostsForm" class="inline-form">
+                <input id="autoFillHostsInput" type="text" placeholder="例如 example.com" autocomplete="off" />
+                <button class="btn primary" type="submit">添加域名</button>
+              </form>
+              <p id="autoFillHostsError" class="form-error" hidden></p>
+              <div id="autoFillHostsList" class="domain-list"></div>
+              <div id="autoFillHostsEmpty" class="empty-small">白名单为空：对所有网站生效。</div>
+            </div>
             <label class="check">
               <input id="allowSequenceSubmit" type="checkbox" data-setting="allowSequenceSubmit" />
               <span>允许填充序列执行“按 Enter”提交（默认关闭，避免误登录）</span>

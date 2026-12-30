@@ -1758,6 +1758,7 @@ async function loadAll() {
     renderActivity();
     renderDomains();
     renderExceptions();
+    renderAutoFillHosts();
     renderPreview();
     renderTakeover();
     renderUsage();
@@ -3996,6 +3997,7 @@ async function saveSettings(patch) {
   renderVault();
   renderDomains();
   renderExceptions();
+  renderAutoFillHosts();
   renderPreview();
   renderTakeover();
   toast('设置已保存');
@@ -4342,6 +4344,56 @@ async function removeDomain(domain) {
   const list = (state.settings.isolatedDomains || []).filter((item) => item !== domain);
   const ok = await saveSettings({ isolatedDomains: list });
   if (ok) toast(`${domain} 已恢复为主域共享`);
+}
+
+function renderAutoFillHosts() {
+  const count = $('autoFillHostsCount');
+  if (!count) return;
+  const list = Array.isArray(state.settings.autoFillPageLoadHosts)
+    ? state.settings.autoFillPageLoadHosts
+    : [];
+  count.textContent = `${list.length} 个`;
+  $('autoFillHostsEmpty').hidden = list.length > 0;
+  const container = $('autoFillHostsList');
+  container.replaceChildren();
+  for (const domain of list) {
+    const row = div('domain-row');
+    const copy = div('');
+    copy.append(div('domain-name', domain));
+    copy.append(div('domain-desc', '仅该域名及其子域在页面加载时自动填充'));
+    const remove = miniButton('移除', 'danger');
+    remove.addEventListener('click', () => void removeAutoFillHost(domain));
+    row.append(copy, remove);
+    container.appendChild(row);
+  }
+}
+
+async function addAutoFillHost(event) {
+  event.preventDefault();
+  setError($('autoFillHostsError'), '');
+  const host = normalizeHost($('autoFillHostsInput').value);
+  if (!host || !isValidHost(host)) {
+    setError($('autoFillHostsError'), '请输入有效域名，例如 example.com');
+    return;
+  }
+  const list = Array.isArray(state.settings.autoFillPageLoadHosts)
+    ? [...state.settings.autoFillPageLoadHosts]
+    : [];
+  if (list.includes(host)) {
+    setError($('autoFillHostsError'), '这个域名已经在白名单中');
+    return;
+  }
+  const ok = await saveSettings({ autoFillPageLoadHosts: [...list, host] });
+  if (ok) {
+    $('autoFillHostsInput').value = '';
+    toast(`${host} 已加入页面加载自动填充白名单`);
+  }
+}
+
+async function removeAutoFillHost(domain) {
+  const list = (state.settings.autoFillPageLoadHosts || []).filter((item) => item !== domain);
+  const ok = await saveSettings({ autoFillPageLoadHosts: list });
+  if (ok) toast(`${domain} 已从白名单移除`);
 }
 
 function renderExceptions() {
@@ -5459,6 +5511,7 @@ function selectSection(name, tab) {
     renderTakeover();
     renderDomains();
     renderExceptions();
+    renderAutoFillHosts();
     renderPreview();
   }
   if (section === 'security') {
@@ -6282,6 +6335,7 @@ function bindEvents() {
   });
 
   $('domainForm').addEventListener('submit', (event) => void addDomain(event));
+  $('autoFillHostsForm').addEventListener('submit', (event) => void addAutoFillHost(event));
   $('exceptionForm').addEventListener('submit', (event) => void addException(event));
   $('previewHost').addEventListener('input', renderPreview);
 

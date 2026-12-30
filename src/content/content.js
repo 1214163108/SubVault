@@ -1250,6 +1250,13 @@
       padding: 7px 12px 9px; border-top: 1px solid rgba(15,23,42,.06);
       font-size: 10.5px; color: #94a3b8;
     }
+    .sv-foot-info { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+    .sv-count {
+      display: inline-flex; align-items: center; height: 16px; padding: 0 6px; border-radius: 999px;
+      background: var(--sv-accent-soft); color: var(--sv-accent); border: 1px solid var(--sv-accent-border);
+      font-size: 10px; font-weight: 700; line-height: 1; white-space: nowrap;
+    }
+    .sv-count[hidden] { display: none !important; }
     .sv-link {
       border: 0; background: transparent; padding: 0; cursor: pointer;
       color: var(--sv-accent); font-size: inherit; font-weight: 600;
@@ -1617,7 +1624,10 @@
           <div class="sv-list" id="sv-list" role="listbox" aria-label="账号列表"></div>
           <div class="sv-risk" data-subvault-risk hidden></div>
           <div class="sv-panel-foot">
-            <span class="sv-mode"></span>
+            <span class="sv-foot-info">
+              <span class="sv-mode"></span>
+              <span class="sv-count" data-subvault-count hidden></span>
+            </span>
             <span class="sv-foot-actions">
               <button class="sv-link sv-inline-gen" type="button">生成密码</button>
               <button class="sv-link sv-manage" type="button">管理密码库</button>
@@ -1678,6 +1688,7 @@
       list: shadow.querySelector('.sv-list'),
       risk: shadow.querySelector('[data-subvault-risk]'),
       mode: shadow.querySelector('.sv-mode'),
+      count: shadow.querySelector('[data-subvault-count]'),
       manage: shadow.querySelector('.sv-manage'),
       inlineGen: shadow.querySelector('.sv-inline-gen'),
       bannerEdit: shadow.querySelector('.sv-banner-edit'),
@@ -1868,6 +1879,16 @@
             .includes(query),
         )
       : state.matches;
+
+    if (ui.count) {
+      const total = matches.length;
+      ui.count.textContent = total
+        ? UI_ENGLISH
+          ? `${total} account${total === 1 ? '' : 's'}`
+          : `${total} 个账号`
+        : '';
+      ui.count.hidden = total === 0;
+    }
 
     if (ui.risk) {
       const risks = [];
@@ -2357,6 +2378,8 @@
       if (isLockedError(result.error)) {
         const status = await send('SV_GET_STATUS');
         showLockedHint({ initialized: Boolean(status.initialized) });
+      } else if (isTopFrame) {
+        showToast(result.error || '保存提示暂不可用，请稍后重试', '', { error: true, category: 'saveResult' });
       }
       return;
     }
@@ -3108,6 +3131,33 @@
       hidePanel();
       hideTrigger();
       showToast(result.username || result.title || '当前账号', '已填入密码', { category: 'fill' });
+      return;
+    }
+    if (mode === 'username') {
+      const usernameField = firstUsernameField();
+      if (!usernameField) {
+        showToast('没有找到可填写的账号框', '', { category: 'fill' });
+        return;
+      }
+      const matches = await getMatches(true);
+      if (matches.length === 0) {
+        showToast(state.locked ? '请先解锁 SubVault' : '当前网站还没有保存的账号', '', { category: 'fill' });
+        return;
+      }
+      const result = await send('SV_FILL', { id: matches[0].id });
+      if (!result.ok) {
+        showToast(result.error || '填充失败', '', { category: 'fill' });
+        return;
+      }
+      if (!result.username) {
+        showToast('该账号没有可填入的用户名', '', { category: 'fill' });
+        return;
+      }
+      setNativeValue(usernameField, result.username);
+      usernameField.focus?.({ preventScroll: true });
+      hidePanel();
+      hideTrigger();
+      showToast(result.username, '已填入账号（未填密码）', { category: 'fill' });
       return;
     }
     const passwordField = pickPasswordField();
