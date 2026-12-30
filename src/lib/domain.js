@@ -1,10 +1,13 @@
 /**
  * Host / subdomain helpers shared by the background, popup and options page.
  *
- * SubVault's default isolation unit is the FULL hostname, so
- * `mail.example.com` and `drive.example.com` never share credentials.
- * An entry can opt into `scope: "domain"`, which then matches the stored
- * registrable domain and every subdomain below it.
+ * SubVault's default matching unit is the registrable (parent) domain, so
+ * `mail.example.com` and `drive.example.com` share credentials unless a domain
+ * is listed in `isolatedDomains`; every host below an isolated domain is then
+ * its own bucket. With `portIsolation` enabled the port becomes part of the key.
+ *
+ * Per-entry `matchDetection` can override the default for one entry:
+ * `default` | `host` | `base` | `startsWith` | `exact` | `regex` | `never`.
  */
 
 import { PSL_RULES } from './psl-data.js';
@@ -100,11 +103,6 @@ export function parseHttpUrl(input) {
 export function hostFromUrl(input) {
   const url = parseHttpUrl(input);
   return url ? normalizeHost(url.hostname) : '';
-}
-
-export function originFromUrl(input) {
-  const url = parseHttpUrl(input);
-  return url ? url.origin : '';
 }
 
 export function isIpHost(host) {
@@ -211,14 +209,6 @@ export function customPslRuleCount() {
   return CUSTOM_PSL_COUNT;
 }
 
-/** True when `host` is exactly `domain` or a subdomain of it. */
-export function isSameOrSubdomain(host, domain) {
-  const h = normalizeHost(host);
-  const d = normalizeHost(domain);
-  if (!h || !d) return false;
-  return h === d || h.endsWith(`.${d}`);
-}
-
 /** Normalize and de-duplicate the user's "isolated main domains" setting. */
 export function normalizeDomainList(list) {
   const result = [];
@@ -276,9 +266,60 @@ export function siteKeyFor(host, isolatedDomains = [], options = {}) {
  * @param {string[]} [isolatedDomains]
  * @param {{port?: string, portIsolation?: boolean}} [options]
  */
+function canonicalUrl(value) {
+  const parsed = parseHttpUrl(String(value || ''));
+  if (!parsed) return '';
+  return `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search}`.toLowerCase();
+}
+
+/**
+ * Per-entry URI match detection modes (Bitwarden-style). Unknown modes fall
+ * back to the vault default so old data and future values stay compatible.
+ * @param {string} mode
+ */
+export function normalizeMatchDetection(mode) {
+  const value = String(mode || '').trim();
+  return ['default', 'host', 'base', 'startsWith', 'exact', 'regex', 'never'].includes(value)
+    ? value
+    : 'default';
+}
+
 export function matchesHost(entry, host, isolatedDomains = [], options = {}) {
   if (!entry || !entry.host) return false;
-  const targetKey = siteKeyFor(host, isolatedDomains, options);
+  const mode = normalizeMatchDetection(entry.matchDetection);
+  if (mode === 'never') return false;
+  const targetHost = normalizeHost(host);
+  if (!targetHost) return false;
+  const targetUrl = String(options.url || '');
+  const entryUrls = [entry.url, ...(Array.isArray(entry.urls) ? entry.urls : [])].filter(Boolean);
+  if (mode === 'host') return normalizeHost(entry.host) === targetHost;
+  if (mode === 'base') {
+    const targetBase = suggestBaseDomain(targetHost);
+    if (!targetBase) return false;
+    const hosts = [entry.host, ...entryUrls.map((u) => parseHttpUrl(u)?.hostname || '')];
+    return hosts.some((h) => h && suggestBaseDomain(normalizeHost(h)) === targetBase);
+  }
+  if (mode === 'exact') {
+    const canonicalTarget = canonicalUrl(targetUrl);
+    if (!canonicalTarget) return false;
+    return entryUrls.some((u) => canonicalUrl(u) === canonicalTarget);
+  }
+  if (mode === 'startsWith') {
+    const lowerTarget = targetUrl.toLowerCase();
+    if (!lowerTarget) return false;
+    return entryUrls.some((u) => lowerTarget.startsWith(String(u).toLowerCase()));
+  }
+  if (mode === 'regex') {
+    if (!targetUrl) return false;
+    return entryUrls.some((pattern) => {
+      try {
+        return new RegExp(String(pattern), 'i').test(targetUrl);
+      } catch {
+        return false;
+      }
+    });
+  }
+  const targetKey = siteKeyFor(targetHost, isolatedDomains, options);
   if (!targetKey) return false;
   const candidates = [{ host: entry.host, port: entry.port }];
   if (Array.isArray(entry.urls)) {

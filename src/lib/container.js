@@ -20,14 +20,40 @@ export const CONTAINER_VERSION = 1;
 export const CONTAINER_EXTENSION = 'svbak';
 const HEADER_BYTES = 8;
 const MAGIC_BYTES = [0x53, 0x56, 0x42, 0x41, 0x4b]; // S V B A K
+/** Upper bound for decompressed export payloads (zip-bomb guard). */
+export const MAX_CONTAINER_OUTPUT_BYTES = 128 * 1024 * 1024;
 
 function gzipSupported() {
   return typeof CompressionStream === 'function' && typeof DecompressionStream === 'function';
 }
 
-async function pipeThrough(bytes, stream) {
+async function pipeThrough(bytes, stream, maxBytes = 0) {
   const source = new Blob([bytes]).stream().pipeThrough(stream);
-  return new Uint8Array(await new Response(source).arrayBuffer());
+  if (!maxBytes) return new Uint8Array(await new Response(source).arrayBuffer());
+  const reader = source.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try {
+        await reader.cancel();
+      } catch {
+        /* ignore */
+      }
+      throw new Error('解压后的内容过大，已拒绝导入');
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 /** Serialize a value into the private binary container. */
@@ -81,7 +107,7 @@ export async function unpackContainer(input) {
     let payload = bytes.subarray(HEADER_BYTES);
     if (gzipped) {
       if (typeof DecompressionStream !== 'function') throw new Error('当前环境不支持解压该文件');
-      payload = await pipeThrough(payload, new DecompressionStream('gzip'));
+      payload = await pipeThrough(payload, new DecompressionStream('gzip'), MAX_CONTAINER_OUTPUT_BYTES);
     }
     const text = new TextDecoder().decode(payload);
     try {
@@ -99,9 +125,4 @@ export async function unpackContainer(input) {
     }
   }
   throw new Error('不是 SubVault 私有导出文件');
-}
-
-/** Best-effort label for file pickers and status lines. */
-export function containerLabel() {
-  return `.${CONTAINER_EXTENSION}`;
 }

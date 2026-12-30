@@ -250,11 +250,12 @@ export function csvToEntries(text, options = {}) {
   for (let i = 1; i < rows.length; i += 1) {
     const row = rows[i];
     if (!row || row.every((cell) => !cell || cell.trim() === '')) continue;
-    const rawUrl = (row[urlIndex] || '').split(/\r?\n/)[0].trim();
-    const password = row[passwordIndex] ?? '';
-    const username = usernameIndex === -1 ? '' : (row[usernameIndex] ?? '').trim();
-    const aliasEmail = aliasIndex === -1 ? '' : (row[aliasIndex] ?? '').trim();
-    const aliasProvider = aliasProviderIndex === -1 ? '' : (row[aliasProviderIndex] ?? '').trim();
+    const rawUrl = unescapeCsvFormula((row[urlIndex] || '').split(/\r?\n/)[0].trim());
+    const password = unescapeCsvFormula(row[passwordIndex] ?? '');
+    const username = usernameIndex === -1 ? '' : unescapeCsvFormula((row[usernameIndex] ?? '').trim());
+    const aliasEmail = aliasIndex === -1 ? '' : unescapeCsvFormula((row[aliasIndex] ?? '').trim());
+    const aliasProvider =
+      aliasProviderIndex === -1 ? '' : unescapeCsvFormula((row[aliasProviderIndex] ?? '').trim());
 
     if (!rawUrl || !password) {
       skipped += 1;
@@ -284,8 +285,9 @@ export function csvToEntries(text, options = {}) {
       timeFallbacks += 1;
     }
 
-    const title = (titleIndex === -1 ? '' : (row[titleIndex] || '').trim()) || host;
-    const notes = noteIndex === -1 ? '' : (row[noteIndex] ?? '');
+    const title =
+      (titleIndex === -1 ? '' : unescapeCsvFormula((row[titleIndex] || '').trim())) || host;
+    const notes = noteIndex === -1 ? '' : unescapeCsvFormula(row[noteIndex] ?? '');
     entries.push({
       title: title.slice(0, 200),
       host,
@@ -318,10 +320,21 @@ export function csvToEntries(text, options = {}) {
   };
 }
 
+const FORMULA_PREFIX = /^[=+\-@\t\r]/;
+
 function escapeCsv(value) {
-  const text = String(value ?? '');
+  let text = String(value ?? '');
+  // Neutralise spreadsheet formula injection (= + - @ leading cells).
+  if (FORMULA_PREFIX.test(text)) text = `'${text}`;
   if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
   return text;
+}
+
+function unescapeCsvFormula(value) {
+  const text = String(value ?? '');
+  return text.length > 1 && text[0] === "'" && FORMULA_PREFIX.test(text.slice(1))
+    ? text.slice(1)
+    : text;
 }
 
 /**
@@ -348,9 +361,4 @@ export function entriesToCsv(entries) {
     );
   }
   return `\uFEFF${lines.join('\r\n')}\r\n`;
-}
-
-/** Used by the import preview to explain the merge scope. */
-export function describeDomainScope(host) {
-  return `${suggestBaseDomain(host)} 及其所有子域名`;
 }

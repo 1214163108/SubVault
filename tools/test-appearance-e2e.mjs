@@ -35,6 +35,12 @@ const extensionId = worker.url().split('/')[2];
 const setup = await context.newPage();
 setup.on('pageerror', (error) => errors.push(String(error)));
 await setup.goto(`chrome-extension://${extensionId}/src/options/options.html`);
+// The first install opens an onboarding tab in the background; close it so
+// this window is not throttled while Playwright takes screenshots.
+for (const other of context.pages()) {
+  if (other !== setup) await other.close().catch(() => {});
+}
+await setup.bringToFront();
 await setup.waitForTimeout(500);
 const result = await setup.evaluate(async () => {
   const api = (message) => chrome.runtime.sendMessage(message);

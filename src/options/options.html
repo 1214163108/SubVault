@@ -73,6 +73,20 @@
         </div>
 
         <section id="section-vault" class="section">
+          <div id="onboardingCard" class="card onboarding-card" hidden>
+            <div class="card-head">
+              <div>
+                <h2>三步开始使用 SubVault</h2>
+                <p>密码库只保存在本机并加密；完成下面的步骤后这张卡片会自动收起。</p>
+              </div>
+              <button id="onboardingDoneBtn" class="btn subtle" type="button">知道了，不再显示</button>
+            </div>
+            <ol class="onboarding-steps">
+              <li><strong>导入或添加账号</strong><span>在“数据与备份”导入浏览器 CSV，或点右上角“+ 添加账号”。</span></li>
+              <li><strong>到网站上试试填充</strong><span>在登录页的用户名框右侧点 SubVault 按钮，选择账号后自动填入用户名和密码。</span></li>
+              <li><strong>建议开启自动锁定与同步</strong><span>在“安全与锁定”设置自动锁定时间；跨浏览器同步需要安装本机同步宿主。</span></li>
+            </ol>
+          </div>
           <div class="stats-grid">
             <button class="stat" type="button" data-stat-filter="all" title="显示全部账号">
               <strong id="statTotal">0</strong><span>账号总数</span>
@@ -249,6 +263,14 @@
                 <small>点击/聚焦登录框后自动打开 popover；不会自动提交。建议删除浏览器自带的已保存密码后再开启。</small>
               </span>
               <input id="autoOpenToggle" type="checkbox" data-setting="autoOpenOnFocus" />
+              <span class="switch"></span>
+            </label>
+            <label class="switch-row">
+              <span>
+                <strong>页面加载时自动填充</strong>
+                <small>登录页加载完成并出现登录框后，自动填入唯一账号或最近使用的账号；不会自动提交。建议先在少量站点试用。</small>
+              </span>
+              <input id="autoFillOnPageLoadToggle" type="checkbox" data-setting="autoFillOnPageLoad" />
               <span class="switch"></span>
             </label>
             <label class="check">
@@ -492,6 +514,7 @@
                 <code id="genPreview"><span>点击“生成预览”</span></code>
                 <button id="genCopyBtn" class="btn subtle" type="button">复制</button>
               </div>
+              <p id="genEntropy" class="muted-text gen-entropy">强度按所选字符集估算，生成后显示约多少 bits 熵。</p>
               <div class="gen-site-rules" id="genSiteRules">
                 <div class="generator-head">
                   <div class="appearance-copy">
@@ -1447,7 +1470,7 @@
               </div>
             </div>
             <label class="field">
-              <span>分享密码（至少 8 位，与主密码无关）</span>
+              <span>分享密码（至少 12 位，与主密码无关）</span>
               <div class="secret-row">
                 <input id="sharePassword" type="password" autocomplete="new-password" />
                 <button id="shareGenerate" class="btn ghost" type="button" aria-label="生成强随机密码">生成</button>
@@ -1969,6 +1992,31 @@
       <div class="dialog-body">
         <div class="form-grid two">
           <label class="field">
+            <span>条目类型</span>
+            <select id="entryKind">
+              <option value="login">登录账号</option>
+              <option value="note">安全笔记</option>
+              <option value="apikey">API 密钥</option>
+              <option value="ssh">SSH 信息</option>
+              <option value="identity">身份资料</option>
+              <option value="card">支付卡</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>网址匹配方式</span>
+            <select id="entryMatchDetection">
+              <option value="default">跟随全局规则（主域共享 / 独立主域）</option>
+              <option value="host">仅当前主机名</option>
+              <option value="base">主域名共享</option>
+              <option value="exact">精确网址</option>
+              <option value="startsWith">网址前缀</option>
+              <option value="regex">正则表达式（匹配其他网址）</option>
+              <option value="never">从不匹配（仅手动查看/复制）</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-grid two">
+          <label class="field">
             <span>网站域名</span>
             <input id="entryHost" type="text" autocomplete="off" placeholder="example.com" />
           </label>
@@ -2063,7 +2111,7 @@
             <input id="entryAttachmentInput" type="file" multiple hidden />
           </div>
           <div id="entryAttachments" class="attachment-list"></div>
-          <p class="muted-text">单个附件最大 256 KB，每个账号最多 10 个，随密码库一起加密。</p>
+          <p class="muted-text">单个附件最大 256 KB，每个账号最多 10 个且合计不超过 1 MB，随密码库一起加密。</p>
         </div>
         <div class="form-grid two">
           <label class="field">
@@ -2238,6 +2286,30 @@
           <div class="empty-icon">♻</div>
           <h3>回收站是空的</h3>
           <p>删除账号后会先进入这里，不会立即永久消失。</p>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="copySiteDialog" class="dialog">
+      <div class="dialog-head">
+        <h3>复制本站全部账号到新地址</h3>
+        <button id="copySiteClose" class="icon-btn" type="button" aria-label="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <p class="muted-text">把来源地址下的全部登录账号（用户名、密码、动态码、备注、自定义字段、附件）复制一份到新地址；原账号保留不变，重复的账号会自动跳过。</p>
+        <div class="field">
+          <span>来源地址</span>
+          <strong id="copySiteSource"></strong>
+        </div>
+        <label class="field">
+          <span>新地址</span>
+          <input id="copySiteTarget" type="text" autocomplete="off" placeholder="https://new.example.com" />
+          <small class="muted-text">需要填写完整的 http(s) 地址；新地址与来源地址不能相同。</small>
+        </label>
+        <div id="copySiteError" class="result error" hidden></div>
+        <div class="dialog-actions">
+          <button id="copySiteCancel" class="btn" type="button">取消</button>
+          <button id="copySiteConfirm" class="btn primary" type="button">复制到新地址</button>
         </div>
       </div>
     </dialog>

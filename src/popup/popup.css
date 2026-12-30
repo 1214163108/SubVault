@@ -1572,3 +1572,28 @@ a:focus-visible,
 .tools-link { margin-top: 10px; }
 .search-hint { margin: 2px 2px 8px; }
 #searchSummary { margin: 0 2px 6px; }
+
+/* v2.9: unlocked vault switcher */
+.vault-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  font-size: var(--fs-sm, 12px);
+  color: var(--muted);
+}
+.vault-switch-row[hidden] { display: none; }
+.vault-switch-row span { flex: none; }
+.vault-switch-row select {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  padding: 2px 0;
+}

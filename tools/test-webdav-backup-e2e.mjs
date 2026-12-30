@@ -89,7 +89,9 @@ async function openExtension(profile) {
 const send = (page, type, payload = {}) =>
   page.evaluate(([kind, extra]) => chrome.runtime.sendMessage({ type: kind, ...extra }), [type, payload]);
 const noIdle = (page) => send(page, 'SV_SET_SETTINGS', {
-  settings: { lockOnSystemLock: false, lockOnSystemIdle: false, autoLockMinutes: 0 },
+  // The test window runs off-screen and can lose focus at any moment; the
+  // blur shield would otherwise cover the settings controls we click below.
+  settings: { lockOnSystemLock: false, lockOnSystemIdle: false, autoLockMinutes: 0, privacyShieldOnBlur: false },
 });
 
 const results = {};
@@ -125,7 +127,8 @@ try {
   results.beforeRestore = before.entries?.map((entry) => entry.username).sort();
 
   await app.page.evaluate(() => document.querySelector('[data-section="sync"]')?.click());
-await app.page.click('#section-sync .subtab[data-tab="webdav"]');
+  await app.page.evaluate(() => { const shield = document.getElementById('privacyShield'); if (shield) shield.hidden = true; });
+  await app.page.click('#section-sync .subtab[data-tab="webdav"]');
   await app.page.waitForTimeout(500);
   results.sectionDebug = await app.page.evaluate(() => ({
     active: document.querySelector('.section.active')?.id || '',

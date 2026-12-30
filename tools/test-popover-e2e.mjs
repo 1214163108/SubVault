@@ -134,8 +134,8 @@ try {
     throw new Error('trigger should not appear on password field');
   }
   const normalPopover = await openPopover(normal);
-  fs.mkdirSync(path.join(root, 'docs'), { recursive: true });
-  await normal.screenshot({ path: path.join(root, 'docs', 'popover.png') });
+  fs.mkdirSync(path.join(root, '.tmp', 'screenshots'), { recursive: true });
+  await normal.screenshot({ path: path.join(root, '.tmp', 'screenshots', 'popover.png') });
   if ((await normalPopover.locator('[data-subvault-search]').count()) !== 0) {
     throw new Error('separate search input should be removed');
   }
@@ -170,7 +170,7 @@ try {
   if (Math.abs(triggerBox.y - usernameBox.y) > 20) {
     throw new Error(`trigger not anchored to username: ${JSON.stringify({ usernameBox, triggerBox })}`);
   }
-  await usernameAnchorPage.screenshot({ path: path.join(root, 'docs', 'popover-username.png') });
+  await usernameAnchorPage.screenshot({ path: path.join(root, '.tmp', 'screenshots', 'popover-username.png') });
   await usernameAnchorTrigger.click();
   await usernameAnchorPage.locator('[data-subvault-account]').filter({ hasText: 'alice' }).first().click();
   await usernameAnchorPage.waitForTimeout(300);

@@ -136,6 +136,7 @@ if (options.phase === 'all' || options.phase === 'static') {
     ['check-i18n', 'tools/check-i18n.mjs'],
     ['verify-manifest', 'tools/verify-manifest.mjs'],
     ['check-dom', 'tools/check-dom.mjs'],
+    ['check-consistency', 'tools/check-consistency.mjs'],
   ]) {
     await runNode([script], { label, logName: `static-${label}.log` });
   }

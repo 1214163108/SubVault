@@ -3275,3 +3275,12 @@ a:focus-visible,
 @media (max-width: 760px) {
   .subtabs { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 6px; }
 }
+
+/* v2.9 additions */
+.custom-field-row { grid-template-columns: minmax(0, 1fr) 92px minmax(0, 1.4fr) auto auto; }
+.custom-field-row select { min-width: 0; }
+.onboarding-card { margin-bottom: 16px; }
+.onboarding-steps { margin: 0; padding: 0 0 0 20px; display: flex; flex-direction: column; gap: 8px; font-size: var(--fs-sm); }
+.onboarding-steps li { display: list-item; }
+.onboarding-steps li span { display: block; color: var(--muted); }
+.gen-entropy { margin: 6px 0 0; font-size: var(--fs-sm); }

@@ -122,7 +122,9 @@ try {
   const setup = await send(app.page, 'SV_SETUP', { password });
   if (!setup?.ok) throw new Error(`setup: ${setup?.error}`);
   await send(app.page, 'SV_SET_SETTINGS', {
-    settings: { lockOnSystemLock: false, lockOnSystemIdle: false, autoLockMinutes: 0 },
+    // The test window runs off-screen and can lose focus at any moment; the
+    // blur shield would otherwise cover the settings controls we click below.
+    settings: { lockOnSystemLock: false, lockOnSystemIdle: false, autoLockMinutes: 0, privacyShieldOnBlur: false },
   });
 
   results.setConfig = await send(app.page, 'SV_SET_WEBDAV', {
@@ -214,6 +216,7 @@ try {
 
   // UI wiring.
   await app.page.evaluate(() => document.querySelector('[data-section="sync"]')?.click());
+  await app.page.evaluate(() => { const shield = document.getElementById('privacyShield'); if (shield) shield.hidden = true; });
   await app.page.click('#section-sync .subtab[data-tab="webdav"]');
   await app.page.waitForSelector('#webdavCard', { state: 'attached', timeout: 10000 });
   await app.page.evaluate(() => { const shield = document.getElementById('privacyShield'); if (shield) shield.hidden = true; });

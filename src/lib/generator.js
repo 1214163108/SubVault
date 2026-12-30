@@ -65,6 +65,21 @@ export function generatePassword(options = {}) {
   return chars.slice(0, length).join('');
 }
 
+/**
+ * Shannon entropy estimate for the random password generated from options (bits).
+ * @param {{length?: number, lower?: boolean, upper?: boolean, digits?: boolean, symbols?: boolean, readable?: boolean}} [options]
+ */
+export function passwordEntropyBits(options = {}) {
+  const length = clampLength(options.length, 20);
+  const classes = options.readable === false ? FULL : READABLE;
+  const selected = ['lower', 'upper', 'digits', 'symbols'].filter(
+    (key) => options[key] !== false,
+  );
+  const active = selected.length > 0 ? selected : ['lower'];
+  const pool = active.reduce((sum, key) => sum + classes[key].length, 0);
+  return Math.round(length * Math.log2(Math.max(2, pool)));
+}
+
 const SEPARATORS = ['-', '.', '_', ' ', '+', ':'];
 
 /**
@@ -89,7 +104,10 @@ export function generatePassphrase(options = {}) {
   return words.join(separator);
 }
 
-export function passphraseEntropyBits(words) {
+export function passphraseEntropyBits(words, options = {}) {
   const count = Math.min(12, Math.max(3, Math.round(Number(words) || 5)));
-  return Math.round(count * Math.log2(PASSPHRASE_WORDS.length));
+  const includeNumber = !options || options.includeNumber !== false;
+  const wordBits = count * Math.log2(PASSPHRASE_WORDS.length);
+  const numberBits = includeNumber ? Math.log2(count * 10) : 0;
+  return Math.round(wordBits + numberBits);
 }

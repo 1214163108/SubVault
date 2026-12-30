@@ -25,6 +25,7 @@ import {
   isEnglish,
   loadI18nDictionary,
   setUiLanguage,
+  tr,
 } from '../lib/i18n.js';
 import { classifyNotice, notifyEnabled } from '../lib/notify.js';
 import { installPrivacyShield } from '../lib/privacy.js';
@@ -153,7 +154,9 @@ function renderAutoLockCountdown() {
   const mm = Math.floor(seconds / 60);
   const ss = String(seconds % 60).padStart(2, '0');
   element.hidden = false;
-  element.textContent = `空闲 ${mm}:${ss} 后自动锁定`;
+  element.textContent = isEnglish()
+    ? `Auto-lock in ${mm}:${ss}`
+    : `空闲 ${mm}:${ss} 后自动锁定`;
 }
 
 function applyTheme(theme = 'system') {
@@ -233,7 +236,9 @@ async function updateMasterStrength(input, bar, text) {
   if (token !== masterStrengthToken || input.value !== value) return;
   bar.style.width = `${result.percent}%`;
   bar.style.background = scoreColor(result.score);
-  text.textContent = `${result.label} · 约 ${Math.round(result.bits)} bits`;
+  text.textContent = isEnglish()
+    ? `${result.label} · ~${Math.round(result.bits)} bits`
+    : `${result.label} · 约 ${Math.round(result.bits)} bits`;
   if (hint) {
     hint.hidden = !result.message;
     hint.textContent = result.message || '';
@@ -277,6 +282,27 @@ async function init() {
   state.autoLockTimer = setInterval(renderAutoLockCountdown, 1000);
 }
 
+function renderVaultSwitch(result) {
+  const row = $('vaultSwitchRow');
+  const select = $('vaultSwitchSelect');
+  if (!row || !select) return;
+  const vaults = Array.isArray(result.vaults) ? result.vaults : [];
+  if (vaults.length < 2) {
+    row.hidden = true;
+    return;
+  }
+  select.replaceChildren();
+  for (const vault of vaults) {
+    const option = document.createElement('option');
+    option.value = vault.id;
+    option.textContent = vault.name;
+    select.append(option);
+  }
+  const activeId = result.activeVaultId || vaults[0]?.id;
+  if (activeId && vaults.some((vault) => vault.id === activeId)) select.value = activeId;
+  row.hidden = false;
+}
+
 async function refresh() {
   setView('loading');
   const result = await send('SV_POPUP_STATE', { host: state.host, port: state.port });
@@ -317,8 +343,12 @@ async function refresh() {
     void refreshDeviceUnlock(result);
     $('autoLockHint').textContent =
       Number.isFinite(minutes) && minutes > 0
-        ? `空闲 ${minutes} 分钟后自动锁定；主密码只在本机使用。`
-        : '浏览器关闭前保持解锁；主密码只在本机使用。';
+        ? isEnglish()
+          ? `Auto-lock after ${minutes} minutes idle; your master password is only used on this device.`
+          : `空闲 ${minutes} 分钟后自动锁定；主密码只在本机使用。`
+        : isEnglish()
+          ? 'Stays unlocked until the browser closes; your master password is only used on this device.'
+          : '浏览器关闭前保持解锁；主密码只在本机使用。';
     setError($('unlockError'), '');
     $('unlockPassword').focus();
     void detectPopupTakeover();
@@ -331,6 +361,7 @@ async function refresh() {
   state.siteKey = result.siteKey || '';
   state.isolated = Boolean(result.isolated);
   state.stats = result.stats || null;
+  renderVaultSwitch(result);
   renderVault();
   void refreshProfiles();
   setView('vault');
@@ -612,14 +643,21 @@ function renderVault() {
   if (!host) {
     $('siteMode').textContent = '打开 http/https 网页后可使用自动填充';
   } else if (state.isolated) {
-    $('siteMode').textContent = `独立子域 · ${displayHost} 的账号不与其他子域共享`;
+    $('siteMode').textContent = isEnglish()
+      ? `Isolated subdomain · accounts for ${displayHost} are not shared with other subdomains`
+      : `独立子域 · ${displayHost} 的账号不与其他子域共享`;
   } else {
-    $('siteMode').textContent = `主域共享 · ${
-      state.siteKey || suggestBaseDomain(host)
-    } 下所有子域共用`;
+    const sharedBase = state.siteKey || suggestBaseDomain(host);
+    $('siteMode').textContent = isEnglish()
+      ? `Shared main domain · all subdomains of ${sharedBase} share these accounts`
+      : `主域共享 · ${sharedBase} 下所有子域共用`;
   }
 
-  $('matchCount').textContent = host ? `${state.matches.length} 个账号` : '';
+  $('matchCount').textContent = host
+    ? isEnglish()
+      ? `${state.matches.length} account${state.matches.length === 1 ? '' : 's'}`
+      : `${state.matches.length} 个账号`
+    : '';
   $('siteTitle').hidden = !host;
   $('siteTitleText').textContent = '本站账号';
   document.querySelector('.app')?.classList.toggle('no-site', !host);
@@ -706,7 +744,7 @@ function buildEntryRow(entry, { showHost = false } = {}) {
   if (entry.expiry === 'expired') bits.push('已过期');
   else if (entry.expiry === 'expiring') bits.push('即将到期');
   if (entry.requireReauth) bits.push('需二次验证');
-  bits.push(`记录于 ${formatDateTime(entry.passwordChangedAt)}`);
+  bits.push(`${tr('记录于')} ${formatDateTime(entry.passwordChangedAt)}`);
   meta.textContent = bits.join(' · ');
   body.append(user, meta);
   if (entry.hasTotp) {
@@ -776,7 +814,11 @@ function renderSearchResults() {
   const summary = $('searchSummary');
   if (summary) {
     summary.hidden = !active;
-    summary.textContent = active ? `${state.searchTotal} 个结果` : '';
+    summary.textContent = active
+      ? isEnglish()
+        ? `${state.searchTotal} result${state.searchTotal === 1 ? '' : 's'}`
+        : `${state.searchTotal} 个结果`
+      : '';
   }
   container.hidden = !active;
   $('searchEmpty').hidden = !active || state.searchResults.length > 0;
@@ -820,10 +862,10 @@ function updatePopupTotpProgress() {
 }
 
 function popupTotpMetaText() {
-  const user = state.totpUsername || '无用户名';
-  if (state.totpKind === 'hotp') return `${user} · 计数器 #${state.totpCounter}`;
-  if (state.totpKind === 'steam') return `${user} · Steam Guard · ${state.totpRemaining} 秒后刷新`;
-  return `${user} · ${state.totpRemaining} 秒后刷新`;
+  const user = state.totpUsername || tr('无用户名');
+  if (state.totpKind === 'hotp') return `${user} · ${tr('计数器')} #${state.totpCounter}`;
+  if (state.totpKind === 'steam') return `${user} · Steam Guard · ${state.totpRemaining} ${tr('秒后刷新')}`;
+  return `${user} · ${state.totpRemaining} ${tr('秒后刷新')}`;
 }
 
 function applyPopupTotp(result) {
@@ -859,7 +901,9 @@ async function openTotp(entry) {
   }
   clearInterval(state.totpTimer);
   state.totpEntryId = entry.id;
-  $('totpTitle').textContent = `${entry.title || entry.host} 的动态码`;
+  $('totpTitle').textContent = isEnglish()
+    ? `${entry.title || entry.host} — one-time code`
+    : `${entry.title || entry.host} 的动态码`;
   applyPopupTotp(result);
   $('totpDialog').showModal();
   state.totpTimer = setInterval(() => {
@@ -933,9 +977,18 @@ async function savePending(id, button) {
     toast(result.error || '保存失败', { error: true });
     return;
   }
-  const account = pending?.username || '当前账号';
-  const action = result.updated ? '更新' : '新增';
-  toast(account, `已${action}账号 · ${pending?.host || state.host}`);
+  const account = pending?.username || tr('当前账号');
+  const savedHost = pending?.host || state.host;
+  toast(
+    account,
+    result.updated
+      ? isEnglish()
+        ? `Account updated · ${savedHost}`
+        : `已更新账号 · ${savedHost}`
+      : isEnglish()
+        ? `Account added · ${savedHost}`
+        : `已新增账号 · ${savedHost}`,
+  );
   await refresh();
 }
 
@@ -1064,9 +1117,14 @@ function updateEntryPolicyHint() {
     ? state.settings.isolatedDomains
     : [];
   if (isHostIsolated(host, isolatedDomains)) {
-    hint.textContent = `独立子域：账号只匹配 ${host}，不会与同主域的其他子域共享。`;
+    hint.textContent = isEnglish()
+      ? `Isolated subdomain: this account only matches ${host} and is not shared with other subdomains of the main domain.`
+      : `独立子域：账号只匹配 ${host}，不会与同主域的其他子域共享。`;
   } else {
-    hint.textContent = `主域共享：${suggestBaseDomain(host)} 下的所有子域共用这个账号。`;
+    const sharedBase = suggestBaseDomain(host);
+    hint.textContent = isEnglish()
+      ? `Shared main domain: all subdomains of ${sharedBase} use this account.`
+      : `主域共享：${sharedBase} 下的所有子域共用这个账号。`;
   }
 }
 
@@ -1186,7 +1244,7 @@ async function setupVault() {
   }
   const button = $('setupBtn');
   setBusy(button, true, '正在创建加密密码库…');
-  const result = await send('SV_SETUP', { password, keyFileBase64 });
+  const result = await send('SV_SETUP', { password, keyFileBase64, weakAck: Boolean(strength.needsConfirm) });
   setBusy(button, false);
   if (!result.ok) {
     setError($('setupError'), result.error || '创建失败');
@@ -1354,6 +1412,27 @@ function bindEvents() {
   $('unlockBtn').addEventListener('click', () => void unlockVault());
   $('deviceUnlockBtn')?.addEventListener('click', () => void unlockWithDevice());
   $('unlockVaultSelect')?.addEventListener('change', syncUnlockVaultMeta);
+  $('vaultSwitchSelect')?.addEventListener('change', async (event) => {
+    const vaultId = String(event.target.value || '');
+    if (!vaultId) return;
+    const result = await send('SV_SELECT_VAULT', { vaultId });
+    if (!result.ok) {
+      toast(result.error || '切换密码库失败', { error: true });
+      await refresh();
+      return;
+    }
+    toast('已切换密码库，请输入该密码库的主密码解锁');
+    await refresh();
+  });
+  $('sidePanelBtn')?.addEventListener('click', async () => {
+    try {
+      if (!chrome.sidePanel?.open) throw new Error('当前浏览器不支持侧边栏');
+      const win = await chrome.windows.getCurrent();
+      await chrome.sidePanel.open({ windowId: win.id });
+    } catch (error) {
+      toast(error?.message || '无法打开侧边栏', { error: true });
+    }
+  });
   $('profileFillBtn')?.addEventListener('click', () => void fillProfile());
   $('unlockPassword').addEventListener('keydown', (event) => {
     if (event.key === 'Enter') void unlockVault();
@@ -1492,6 +1571,27 @@ function bindEvents() {
   });
   $('reauthPassword')?.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') void confirmReauth();
+  });
+  // Quick search: "/" or Ctrl/Cmd+K jumps to the search tab from anywhere in
+  // the unlocked panel (ignored while typing in a field or a dialog is open).
+  document.addEventListener('keydown', (event) => {
+    if (event.defaultPrevented || event.altKey) return;
+    if (document.body.dataset.view !== 'vault') return;
+    if (document.querySelector('dialog[open]')) return;
+    const target = event.target;
+    const editing = Boolean(
+      target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable),
+    );
+    const slash = event.key === '/' && !editing && !event.ctrlKey && !event.metaKey;
+    const ctrlK =
+      (event.ctrlKey || event.metaKey) && !event.shiftKey && String(event.key).toLowerCase() === 'k';
+    if (!slash && !ctrlK) return;
+    event.preventDefault();
+    selectPopupTab('search');
   });
 }
 

@@ -67,7 +67,11 @@ import {
   normalizeTotpSecret,
   parseOtpAuthUri,
 } from '../lib/totp.js';
-import { generatePassword, generatePassphrase } from '../lib/generator.js';
+import {
+  generatePassword,
+  generatePassphrase,
+  passphraseEntropyBits,
+} from '../lib/generator.js';
 import { entryMatchesQuery } from '../lib/search.js';
 import {
   LIMITS,
@@ -87,8 +91,38 @@ import {
   sortEntries,
   trashSummary,
 } from '../lib/entry-model.js';
-import { isWeakPasswordHash } from '../vendor/weak-passwords.js';
 import { masterPasswordPolicyError } from '../lib/master-policy.js';
+
+/** Loaded on the first health query instead of every service-worker cold start. */
+let weakPasswordHashModule = null;
+async function isWeakPasswordHashLazy(digest) {
+  if (!weakPasswordHashModule) {
+    weakPasswordHashModule = import('../vendor/weak-passwords.js').catch((error) => {
+      weakPasswordHashModule = null;
+      throw error;
+    });
+  }
+  const mod = await weakPasswordHashModule;
+  return typeof mod.isWeakPasswordHash === 'function' ? mod.isWeakPasswordHash(digest) : false;
+}
+
+/** Messages a content script (web page) may send; everything else needs an extension page. */
+const CONTENT_MESSAGE_ALLOWLIST = new Set([
+  'SV_GET_SETTINGS',
+  'SV_GET_STATUS',
+  'SV_GET_MATCHES',
+  'SV_FILL',
+  'SV_GET_SITE_TOTP',
+  'SV_CHECK_SAVE',
+  'SV_GET_PENDING',
+  'SV_DISMISS_PENDING',
+  'SV_SAVE_PENDING',
+  'SV_IGNORE_SITE',
+  'SV_GET_ALIASES',
+  'SV_GET_PROFILE',
+  'SV_OPEN_OPTIONS',
+  'SV_GENERATE_PASSWORD',
+]);
 
 const AAD = 'subvault:vault:v1';
 const VAULT_CIPHER = 'AES-GCM';
@@ -123,6 +157,9 @@ const DEFAULT_SETTINGS = {
   autoLockMinutes: 15,
   autoFill: false,
   autoOpenOnFocus: false,
+  autoFillOnPageLoad: false,
+  autoFillPageLoadHosts: [],
+  onboardingDone: false,
   allowSequenceSubmit: false,
   privacyShieldOnBlur: true,
   otpToastSeconds: 5,
@@ -449,11 +486,14 @@ async function readSessionArea(key, fallback) {
   }
 }
 
-async function writeSessionArea(key, value) {
+async function writeSessionArea(key, value, options = {}) {
   try {
     await chrome.storage.session.set({ [key]: value });
-  } catch {
-    /* session storage may be unavailable */
+  } catch (error) {
+    /* session storage may be unavailable; pending saves must surface the failure */
+    if (options.strict) {
+      throw new Error('临时会话存储不可用，无法保存待确认的登录信息');
+    }
   }
 }
 
@@ -619,6 +659,11 @@ function recordActivity(action, detail = '') {
 
 const BREACH_DICT_KEY = 'breachDictionary';
 let breachDictCache = null;
+// Cross-call health caches (cleared on lock) so re-listing a large vault does
+// not re-hash every password.
+const weakHealthCache = new Map();
+const breachHealthCache = new Map();
+const HEALTH_CACHE_MAX = 2000;
 
 function emptyBreachDict() {
   return { set: new Set(), count: 0, importedAt: 0, name: '', plaintextCount: 0 };
@@ -648,8 +693,14 @@ async function loadBreachDictionary() {
 
 async function isPasswordBreached(dict, password) {
   if (!dict || !dict.set.size || !password) return false;
+  const key = `${dict.importedAt}\n${password}`;
+  const cached = breachHealthCache.get(key);
+  if (cached !== undefined) return cached;
   const digest = (await sha1Hex(String(password))).toUpperCase();
-  return dict.set.has(digest);
+  const value = dict.set.has(digest);
+  if (breachHealthCache.size >= HEALTH_CACHE_MAX) breachHealthCache.clear();
+  breachHealthCache.set(key, value);
+  return value;
 }
 
 function breachDictStatus(dict) {
@@ -659,6 +710,70 @@ function breachDictStatus(dict) {
     name: dict.name,
     plaintextCount: dict.plaintextCount,
   };
+}
+
+const LOOKALIKE_DIGIT_MAP = { '0': 'o', '1': 'l', '3': 'e', '4': 'a', '5': 's', '7': 't', '8': 'b' };
+function hostSkeleton(host) {
+  return String(host || '').toLowerCase().replace(/^www\./, '')
+    .replace(/rn/g, 'm').replace(/vv/g, 'w').replace(/cl/g, 'd')
+    .replace(/[0134578]/g, (ch) => LOOKALIKE_DIGIT_MAP[ch] || ch)
+    .replace(/[il|]/g, 'l');
+}
+function editDistance(a, b, max) {
+  const m = a.length;
+  const n = b.length;
+  if (Math.abs(m - n) > max) return max + 1;
+  let prev = new Array(n + 1);
+  let cur = new Array(n + 1);
+  for (let j = 0; j <= n; j += 1) prev[j] = j;
+  for (let i = 1; i <= m; i += 1) {
+    cur[0] = i;
+    let rowMin = cur[0];
+    for (let j = 1; j <= n; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      if (cur[j] < rowMin) rowMin = cur[j];
+    }
+    if (rowMin > max) return max + 1;
+    const tmp = prev; prev = cur; cur = tmp;
+  }
+  return prev[n];
+}
+function findLookalikeHosts(host, entries, matches) {
+  if (!host || !Array.isArray(entries) || entries.length === 0) return [];
+  const target = normalizeHost(host);
+  if (!target) return [];
+  const matchedHosts = new Set((matches || []).map((entry) => normalizeHost(entry.host)));
+  if (matchedHosts.has(target)) return [];
+  const targetSkel = hostSkeleton(target);
+  const results = [];
+  const seen = new Set();
+  for (const entry of entries) {
+    const candidates = [normalizeHost(entry.host)];
+    if (Array.isArray(entry.urls)) {
+      for (const raw of entry.urls) {
+        try { candidates.push(normalizeHost(new URL(String(raw)).hostname)); } catch { /* ignore */ }
+      }
+    }
+    for (const candidate of candidates) {
+      if (!candidate || candidate === target || seen.has(candidate) || matchedHosts.has(candidate)) continue;
+      const skel = hostSkeleton(candidate);
+      let similar = skel === targetSkel;
+      if (!similar) {
+        const len = Math.max(skel.length, targetSkel.length);
+        const maxEdits = len >= 12 ? 2 : 1;
+        if (len >= 6 && Math.abs(skel.length - targetSkel.length) <= maxEdits) {
+          similar = editDistance(skel, targetSkel, maxEdits) <= maxEdits;
+        }
+      }
+      if (similar) {
+        seen.add(candidate);
+        results.push({ host: candidate, title: entry.title || candidate });
+        if (results.length >= 3) return results;
+      }
+    }
+  }
+  return results;
 }
 
 function normalizeSyncTrigger(value) {
@@ -833,6 +948,22 @@ function setChromeSetting(setting, value) {
 
 async function getTakeoverStatus() {
   const settings = await getSettings();
+  let privacyGranted = true;
+  try {
+    privacyGranted = await chrome.permissions.contains({ permissions: ['privacy'] });
+  } catch {
+    privacyGranted = false;
+  }
+  if (!privacyGranted) {
+    return {
+      supported: false,
+      needsPermission: true,
+      enabled: Boolean(settings.disableChromeSavePrompt),
+      chromeValue: null,
+      changedByUs: false,
+      levelOfControl: 'permission_required',
+    };
+  }
   const setting = chromePasswordSetting();
   if (!setting) {
     return {
@@ -1161,6 +1292,8 @@ async function lockVault({ broadcast = true } = {}) {
   try {
     if (session) void recordActivity('lock', '');
     session = null;
+    weakHealthCache.clear();
+    breachHealthCache.clear();
     lastSessionPersist = 0;
     await sessionPersistChain;
     await clearNeverLockCopy();
@@ -2717,7 +2850,7 @@ async function readPending() {
 }
 
 async function writePending(list) {
-  await writeSessionArea(STORAGE.pending, list.slice(-LIMITS.pending));
+  await writeSessionArea(STORAGE.pending, list.slice(-LIMITS.pending), { strict: true });
   await refreshBadge();
 }
 
@@ -2742,7 +2875,10 @@ function badgeTextForTab(tab, travel) {
   const host = normalizeHost(parsed.hostname);
   const port = normalizePort(parsed.port);
   const count = session.data.entries.filter(
-    (entry) => entryMatches(entry, host, port) && !travelHides(entry, travel),
+    (entry) =>
+      (entry.kind || 'login') === 'login' &&
+      entryMatches(entry, host, port, tab.url || '') &&
+      !travelHides(entry, travel),
   ).length;
   return count > 0 ? String(Math.min(count, 99)) : '';
 }
@@ -2799,19 +2935,23 @@ function matchOptions(port = '') {
   };
 }
 
-function entryMatches(entry, host, port = '') {
+function entryMatches(entry, host, port = '', url = '') {
+  const options = matchOptions(port);
+  if (url) options.url = String(url);
   return matchesHost(
     entry,
     host,
     settingsCache?.isolatedDomains || [],
-    matchOptions(port),
+    options,
   );
 }
 
-function findEntriesForHost(host, port = '') {
+function findEntriesForHost(host, port = '', url = '') {
   if (!session) return [];
   return sortEntries(
-    session.data.entries.filter((entry) => entryMatches(entry, host, port)),
+    session.data.entries.filter(
+      (entry) => (entry.kind || 'login') === 'login' && entryMatches(entry, host, port, url),
+    ),
   );
 }
 
@@ -2904,7 +3044,7 @@ async function deleteProfile(id) {
  * with the same username are updated instead of duplicated.
  */
 async function upsertCredential(input, hostOverride) {
-  const normalized = normalizeEntryInput(input, hostOverride);
+  const normalized = normalizeEntryInput(input, hostOverride, { strict: true });
   const s = await requireUnlocked();
   const isolated = settingsCache?.isolatedDomains || [];
   const now = Date.now();
@@ -3116,12 +3256,24 @@ async function mergeImported(rows, source) {
 /* Operations                                                          */
 /* ------------------------------------------------------------------ */
 
-async function validateMasterPassword(password) {
-  // The zxcvbn estimate runs in the extension pages before they send
-  // SV_SETUP / SV_CREATE_VAULT / SV_CHANGE_MASTER; the worker keeps only
-  // the cheap checks from lib/master-policy.js so its cold start stays small.
+async function validateMasterPassword(password, weakAck = false) {
+  // Cheap checks first; then the same zxcvbn estimator the pages use, loaded
+  // lazily so the worker cold start stays small. Pages send weakAck=true only
+  // after the user explicitly confirmed a "一般" (50–60 bits) password.
   const error = masterPasswordPolicyError(password);
   if (error) throw new Error(error);
+  let result;
+  try {
+    const { evaluateMasterPassword } = await import('../lib/strength.js');
+    result = await evaluateMasterPassword(password);
+  } catch (loadError) {
+    console.warn('[SubVault] master password estimator unavailable:', loadError?.message || loadError);
+    return;
+  }
+  if (result.blocked) throw new Error(result.message || '主密码强度不足，请更换更长的随机密码');
+  if (result.needsConfirm && weakAck !== true) {
+    throw new Error(result.message || '该主密码强度一般，请先在页面勾选确认后再继续');
+  }
 }
 
 /** Tell every http(s) tab that the vault is now usable, without a reload. */
@@ -3143,8 +3295,8 @@ function preferredKdfParams() {
   return settingsCache?.kdfAlgorithm === 'pbkdf2' ? createKdfParams() : createArgon2Params();
 }
 
-async function setupVault(password, keyFileBase64 = '', name = '默认密码库') {
-  await validateMasterPassword(password);
+async function setupVault(password, keyFileBase64 = '', name = '默认密码库', weakAck = false) {
+  await validateMasterPassword(password, weakAck);
   await getSettings();
   const index = await getVaultIndex();
   if (index.length) throw new Error('密码库已存在，请直接解锁');
@@ -3195,9 +3347,9 @@ async function setupVault(password, keyFileBase64 = '', name = '默认密码库'
   return { unlocked: true, created: true, vaultId: activeVaultId };
 }
 
-async function createVault(name, password, keyFileBase64 = '', sender = null) {
+async function createVault(name, password, keyFileBase64 = '', sender = null, weakAck = false) {
   if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
-  await validateMasterPassword(password);
+  await validateMasterPassword(password, weakAck);
   await getSettings();
   const index = await getVaultIndex();
   if (index.length >= 20) throw new Error('最多保存 20 个密码库');
@@ -3484,9 +3636,9 @@ async function unlockVault(password, keyFileBase64 = '', vaultId = '') {
   }
 }
 
-async function changeMasterPassword(current, next, keyFileBase64 = '') {
+async function changeMasterPassword(current, next, keyFileBase64 = '', weakAck = false) {
   if (typeof current !== 'string' || !current) throw new Error('请输入当前主密码');
-  await validateMasterPassword(next);
+  await validateMasterPassword(next, weakAck);
   await unlockVault(current, keyFileBase64);
   // Rewrap only. The payload box must stay byte-identical so a password
   // change does not re-encrypt the whole vault.
@@ -3547,6 +3699,7 @@ const RESTORE_SETTING_KEYS = [
   'autoLockMinutes',
   'autoFill',
   'autoOpenOnFocus',
+  'autoFillOnPageLoad',
   'allowSequenceSubmit',
   'privacyShieldOnBlur',
   'otpToastSeconds',
@@ -3596,6 +3749,7 @@ function normalizeRestoredSettings(input) {
   for (const key of [
     'autoFill',
     'autoOpenOnFocus',
+    'autoFillOnPageLoad',
     'allowSequenceSubmit',
     'privacyShieldOnBlur',
     'savePrompt',
@@ -3765,6 +3919,14 @@ function senderPort(sender) {
 async function handleMessage(message, sender) {
   const type = message?.type;
 
+  // Default deny: only extension pages may call anything except the explicit
+  // content-script allowlist above.
+  if (!isExtensionPage(sender)) {
+    if (!isContentContext(sender) || !CONTENT_MESSAGE_ALLOWLIST.has(type)) {
+      throw new Error('仅扩展页面可执行该操作');
+    }
+  }
+
   switch (type) {
     case 'SV_GET_STATUS': {
       await getSettings();
@@ -3832,6 +3994,7 @@ async function handleMessage(message, sender) {
           message.password,
           String(message.keyFileBase64 || ''),
           String(message.name || '默认密码库'),
+          message.weakAck === true,
         );
       });
 
@@ -3869,6 +4032,7 @@ async function handleMessage(message, sender) {
           message.password,
           String(message.keyFileBase64 || ''),
           sender,
+          message.weakAck === true,
         ),
       );
       await setActiveVault(created.vaultId);
@@ -3924,6 +4088,7 @@ async function handleMessage(message, sender) {
           message.currentPassword,
           message.newPassword,
           String(message.keyFileBase64 || ''),
+          message.weakAck === true,
         ),
       );
 
@@ -3959,7 +4124,12 @@ async function handleMessage(message, sender) {
         options = rule ? { ...rule } : { ...(settings.generatorOptions || {}) };
       }
       if (options.mode === 'passphrase' || message.mode === 'passphrase') {
-        return { password: generatePassphrase(options), mode: 'passphrase' };
+        const words = Math.min(12, Math.max(3, Math.round(Number(options.words) || 5)));
+        return {
+          password: generatePassphrase(options),
+          mode: 'passphrase',
+          entropyBits: passphraseEntropyBits(words, options),
+        };
       }
       const password = generatePassword({
         length: options.length,
@@ -3967,8 +4137,9 @@ async function handleMessage(message, sender) {
         upper: options.upper,
         digits: options.digits,
         symbols: options.symbols,
+        readable: options.readable,
       });
-      return { password };
+      return { password, mode: 'password' };
     }
 
     case 'SV_REAUTH': {
@@ -4108,6 +4279,7 @@ async function handleMessage(message, sender) {
       return enqueue(() => wipeVault());
 
     case 'SV_GET_SYNC_CONFIG': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       await requireUnlocked();
       const config = session?.data?.webdav || null;
       return {
@@ -4147,9 +4319,11 @@ async function handleMessage(message, sender) {
       return webdavBackupNow(sender);
 
     case 'SV_WEBDAV_BACKUP_STATUS':
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       return { ok: true, ...(await webdavBackupStatus()) };
 
     case 'SV_WEBDAV_HISTORY':
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       return webdavHistory(sender);
 
     case 'SV_WEBDAV_PRUNE':
@@ -4159,6 +4333,7 @@ async function handleMessage(message, sender) {
       });
 
     case 'SV_WEBDAV_BACKUP_RUN':
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       return webdavAutoBackupTick({ force: message.force !== false });
 
     case 'SV_WEBDAV_TEST': {
@@ -4381,6 +4556,7 @@ async function handleMessage(message, sender) {
     }
 
     case 'SV_SYNC_STATUS':
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       await syncMetaReady;
       await getSettings();
       try {
@@ -4394,6 +4570,7 @@ async function handleMessage(message, sender) {
       return syncStatusPayload();
 
     case 'SV_SYNC_NOW':
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       await loadSession();
       if (!session) throw new Error('密码库已锁定');
       await syncPoll({ force: true });
@@ -4405,6 +4582,7 @@ async function handleMessage(message, sender) {
       return resolveSyncConflict(String(message.strategy || ''));
 
     case 'SV_SYNC_REMOTE_INFO': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       // Cheap, decrypt-free answer to "does the host hold a *different*
       // vault?" — used to offer the takeover entry instead of silently
       // pretending the two vaults are in sync.
@@ -4455,6 +4633,7 @@ async function handleMessage(message, sender) {
     }
 
     case 'SV_SYNC_PULL':
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       await requireUnlocked();
       return syncPullWithPassword(
         String(message.password || ''),
@@ -4484,10 +4663,12 @@ async function handleMessage(message, sender) {
     }
 
     case 'SV_SYNC_PUSH':
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       await requireUnlocked();
       return pushLocalVault();
 
     case 'SV_SYNC_DISCONNECT':
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       if (nativePort) {
         nativePort.disconnect();
         nativePort = null;
@@ -4497,6 +4678,7 @@ async function handleMessage(message, sender) {
       return { disconnected: true };
 
     case 'SV_POPUP_STATE': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       await getSettings();
       const vaultsPayload = await vaultListPayload();
       const vaultBlob = await getVaultBlob();
@@ -4520,6 +4702,7 @@ async function handleMessage(message, sender) {
 
       const host = normalizeHost(message.host);
       const port = normalizePort(message.port);
+      const targetUrl = String(message.url || '');
       const isolated = settingsCache?.isolatedDomains || [];
       const siteKey = host
         ? siteKeyFor(host, isolated, {
@@ -4529,7 +4712,11 @@ async function handleMessage(message, sender) {
         : '';
       const matches = host
         ? sortEntries(
-            session.data.entries.filter((entry) => entryMatches(entry, host, port)),
+            session.data.entries.filter(
+              (entry) =>
+                (entry.kind || 'login') === 'login' &&
+                entryMatches(entry, host, port, targetUrl),
+            ),
           ).map(safeEntry)
         : [];
       const pending = (await readPending())
@@ -4570,6 +4757,9 @@ async function handleMessage(message, sender) {
       const port = isContentContext(sender)
         ? senderPort(sender)
         : normalizePort(message.port);
+      const targetUrl = isContentContext(sender)
+        ? String(sender.url || '')
+        : String(message.url || '');
       const isolated = settingsCache?.isolatedDomains || [];
       if (!session || !(await enforceAutoLock())) {
         return {
@@ -4584,6 +4774,7 @@ async function handleMessage(message, sender) {
             : '',
           isolated: host ? isHostIsolated(host, isolated) : false,
           matches: [],
+          lookalike: [],
         };
       }
       touchSession();
@@ -4597,8 +4788,18 @@ async function handleMessage(message, sender) {
           isolated: false,
           policy: {},
           matches: [],
+          lookalike: [],
         };
       }
+      const matched = findEntriesForHost(host, port, targetUrl)
+        .filter((entry) => !travelHides(entry, travel))
+        .map(safeEntry)
+        .sort(
+          (a, b) =>
+            Number(Boolean(b.favorite)) - Number(Boolean(a.favorite)) ||
+            (b.lastUsedAt || 0) - (a.lastUsedAt || 0) ||
+            (a.username || '').localeCompare(b.username || ''),
+        );
       return {
         locked: false,
         host,
@@ -4609,15 +4810,8 @@ async function handleMessage(message, sender) {
         }),
         isolated: isHostIsolated(host, isolated),
         policy: sitePolicyFor(host),
-        matches: findEntriesForHost(host, port)
-          .filter((entry) => !travelHides(entry, travel))
-          .map(safeEntry)
-          .sort(
-            (a, b) =>
-              Number(Boolean(b.favorite)) - Number(Boolean(a.favorite)) ||
-              (b.lastUsedAt || 0) - (a.lastUsedAt || 0) ||
-              (a.username || '').localeCompare(b.username || ''),
-          ),
+        matches: matched,
+        lookalike: findLookalikeHosts(host, session.data.entries, matched),
       };
     }
 
@@ -4631,25 +4825,43 @@ async function handleMessage(message, sender) {
         : normalizePort(message.port);
       const entry = findEntry(message.id);
       if (!entry) throw new Error('账号不存在');
+      if ((entry.kind || 'login') !== 'login') {
+        throw new Error('只有登录类条目可以填充到网页');
+      }
       if (travelHides(entry, await getTravel())) throw new Error('该账号在旅行模式中已隐藏');
-      if (!targetHost || !entryMatches(entry, targetHost, targetPort)) {
+      const fillUrl = isContentContext(sender)
+        ? String(sender.url || '')
+        : String(message.url || '');
+      if (!targetHost || !entryMatches(entry, targetHost, targetPort, fillUrl)) {
         throw new Error('该账号不属于当前网站，已阻止填充');
       }
       if (entry.requireReauth && !(session.reauthUntil && Date.now() < session.reauthUntil)) {
         throw new Error('该账号已开启二次验证，请先在 SubVault 弹窗或设置页验证主密码后再填充');
       }
-      entry.lastUsedAt = Date.now();
-      await saveVault();
-      void recordActivity('fill', entry.title || entry.host || '');
       let totpCode = '';
+      let advanceHotp = false;
       if (entry.totpSecret) {
         try {
           const totp = await generateOtpForEntry(entry);
           totpCode = totp.code;
+          advanceHotp = (entry.totpType || 'totp') === 'hotp';
         } catch {
           /* a malformed legacy secret should not block password fill */
         }
       }
+      const filledAt = Date.now();
+      await enqueue(async () => {
+        const s = await requireUnlocked();
+        const target = s.data.entries.find((item) => item.id === entry.id);
+        if (!target) return;
+        target.lastUsedAt = filledAt;
+        if (advanceHotp) {
+          target.totpCounter = (Number(target.totpCounter) || 0) + 1;
+          target.updatedAt = filledAt;
+        }
+        await saveVault();
+      });
+      void recordActivity('fill', entry.title || entry.host || '');
       return {
         username: entry.username || '',
         password: entry.password,
@@ -4708,20 +4920,34 @@ async function handleMessage(message, sender) {
           throw new Error('页面与待保存信息不匹配');
         }
       }
+      const edit = message.edit && typeof message.edit === 'object' ? message.edit : null;
+      let targetHost = pending.host;
+      let targetUsername = pending.username;
+      let targetTitle = '';
+      if (edit) {
+        if (typeof edit.host === 'string' && edit.host.trim()) {
+          const nextHost = normalizeHost(edit.host);
+          if (!isValidHost(nextHost)) throw new Error('网址格式无效');
+          targetHost = nextHost;
+        }
+        if (typeof edit.username === 'string') targetUsername = edit.username.trim().slice(0, 320);
+        if (typeof edit.title === 'string') targetTitle = edit.title.trim().slice(0, 120);
+      }
       const result = await enqueue(() =>
         upsertCredential(
           {
-            host: pending.host,
+            host: targetHost,
             port: pending.port,
-            username: pending.username,
+            username: targetUsername,
             password: pending.password,
             source: 'autosave',
+            ...(targetTitle ? { title: targetTitle } : {}),
           },
-          pending.host,
+          targetHost,
         ),
       );
       await writePending(list.filter((item) => item.id !== pending.id));
-      return { ...result, saved: true, host: pending.host };
+      return { ...result, saved: true, host: targetHost };
     }
 
     case 'SV_DISMISS_PENDING': {
@@ -4890,16 +5116,22 @@ async function handleMessage(message, sender) {
       const now = Date.now();
       const breachDict = await loadBreachDictionary();
       const maxAgeDays = normalizePasswordMaxAge(settingsCache?.passwordMaxAgeDays);
-      const weakPasswords = new Map();
       const isWeak = async (password) => {
         const key = String(password || '');
-        if (weakPasswords.has(key)) return weakPasswords.get(key);
+        if (weakHealthCache.has(key)) return weakHealthCache.get(key);
         const digest = await sha256Hex(key);
-        const weak =
+        let weak =
           passwordStrength(key).score <= 1 ||
-          isCommonPassword(key) ||
-          isWeakPasswordHash(digest);
-        weakPasswords.set(key, weak);
+          isCommonPassword(key);
+        if (!weak) {
+          try {
+            weak = await isWeakPasswordHashLazy(digest);
+          } catch {
+            weak = false;
+          }
+        }
+        if (weakHealthCache.size >= HEALTH_CACHE_MAX) weakHealthCache.clear();
+        weakHealthCache.set(key, weak);
         return weak;
       };
       const entries = [];
@@ -4941,6 +5173,9 @@ async function handleMessage(message, sender) {
     }
 
     case 'SV_GET_ALIASES': {
+      if (!isExtensionPage(sender) && !isContentContext(sender)) {
+        throw new Error('无效的调用来源');
+      }
       const s = await requireUnlocked();
       const travel = await getTravel();
       const seen = new Set();
@@ -4971,6 +5206,8 @@ async function handleMessage(message, sender) {
           .filter((entry) => !travelHides(entry, travel))
           .map((entry) => ({
           id: entry.id,
+          kind: entry.kind || 'login',
+          matchDetection: entry.matchDetection || 'default',
           title: entry.title || entry.host,
           host: entry.host,
           port: entry.port || '',
@@ -5007,6 +5244,8 @@ async function handleMessage(message, sender) {
       if (travelHides(entry, await getTravel())) throw new Error('该账号在旅行模式中已隐藏');
       return {
         id: entry.id,
+        kind: entry.kind || 'login',
+        matchDetection: entry.matchDetection || 'default',
         username: entry.username || '',
         password: entry.password,
         notes: entry.notes || '',
@@ -5201,12 +5440,102 @@ async function handleMessage(message, sender) {
       });
     }
 
+    case 'SV_COPY_SITE_ENTRIES': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
+      return enqueue(async () => {
+        const s = await requireUnlocked();
+        const sourceHost = normalizeHost(message.sourceHost);
+        const sourcePort = normalizePort(message.sourcePort);
+        if (!sourceHost) throw new Error('请选择来源地址');
+        const rawTarget = String(message.target || '').trim();
+        if (!rawTarget) throw new Error('请输入新地址');
+        const parsed = parseHttpUrl(rawTarget);
+        const targetHost = normalizeHost(parsed?.hostname || '');
+        if (!parsed || !isValidHost(targetHost)) {
+          throw new Error('新地址格式不正确，例如 https://new.example.com');
+        }
+        const targetPort = normalizePort(parsed.port);
+        const targetUrl = parsed.href;
+        const travel = await getTravel();
+        const sourceEntries = s.data.entries.filter(
+          (entry) =>
+            (entry.kind || 'login') === 'login' &&
+            entryMatches(entry, sourceHost, sourcePort) &&
+            !travelHides(entry, travel),
+        );
+        if (!sourceEntries.length) throw new Error('该地址下没有可复制的登录账号');
+        if (targetHost === sourceHost && targetPort === sourcePort) {
+          throw new Error('新地址与来源地址相同，无需复制');
+        }
+        if (message.dryRun) {
+          return { ok: true, matched: sourceEntries.length, targetHost };
+        }
+        if (s.data.entries.length + sourceEntries.length > LIMITS.entries) {
+          throw new Error('密码库条目已达上限，无法复制');
+        }
+        const now = Date.now();
+        const keyOf = (host, port, username, password) =>
+          [host, port || '', username || '', password || ''].join('\u0001');
+        const existing = new Set(
+          s.data.entries.map((entry) =>
+            keyOf(entry.host, entry.port, entry.username, entry.password),
+          ),
+        );
+        let copied = 0;
+        let skipped = 0;
+        const created = [];
+        for (const entry of sourceEntries) {
+          const key = keyOf(targetHost, targetPort, entry.username, entry.password);
+          if (existing.has(key)) {
+            skipped += 1;
+            continue;
+          }
+          existing.add(key);
+          const copy = JSON.parse(JSON.stringify(entry));
+          copy.id = randomId();
+          copy.host = targetHost;
+          copy.port = targetPort;
+          copy.url = targetUrl;
+          copy.urls = [];
+          copy.favorite = false;
+          copy.lastUsedAt = 0;
+          copy.history = [];
+          copy.passkey = null;
+          copy.createdAt = now;
+          copy.updatedAt = now;
+          copy.source = 'copy-site';
+          s.data.entries.push(copy);
+          created.push(copy.id);
+          copied += 1;
+        }
+        if (copied > 0) {
+          s.data.updatedAt = now;
+          await saveVault();
+          void recordActivity('copy-site', `${sourceHost} → ${targetHost}（${copied} 个账号）`);
+        }
+        return {
+          ok: true,
+          copied,
+          skipped,
+          total: sourceEntries.length,
+          targetHost,
+          targetPort,
+          targetUrl,
+          created,
+        };
+      });
+    }
+
     case 'SV_LIST_PROFILES': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       const s = await requireUnlocked();
       return { ok: true, profiles: (s.data.profiles || []).map(safeProfile) };
     }
 
     case 'SV_GET_PROFILE': {
+      if (!isExtensionPage(sender) && !isContentContext(sender)) {
+        throw new Error('无效的调用来源');
+      }
       await requireUnlocked();
       const profile = findProfile(String(message.id || ''));
       if (!profile) throw new Error('资料模板不存在');
@@ -5214,9 +5543,11 @@ async function handleMessage(message, sender) {
     }
 
     case 'SV_SAVE_PROFILE':
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       return enqueue(() => saveProfile(message.profile || message));
 
     case 'SV_DELETE_PROFILE':
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       return enqueue(() => deleteProfile(String(message.id || '')));
 
     case 'SV_ADD_ENTRY': {
@@ -5237,6 +5568,7 @@ async function handleMessage(message, sender) {
         const normalized = normalizeEntryInput(
           { ...message.entry, url: message.entry?.url },
           entry.host,
+          { strict: true },
         );
         if (message.entry?.totpSecret === undefined) {
           normalized.totpSecret = entry.totpSecret || '';
@@ -5705,11 +6037,15 @@ async function handleMessage(message, sender) {
     }
 
     case 'SV_GET_SETTINGS': {
+      if (!isExtensionPage(sender) && !isContentContext(sender)) {
+        throw new Error('无效的调用来源');
+      }
       await getSettings();
       return { settings: settingsCache };
     }
 
     case 'SV_SITE_KEY': {
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       const parsed = parseHttpUrl(message.url);
       if (!parsed) return { ok: false, error: '无效网址' };
       const settings = await getSettings();
@@ -5723,6 +6059,7 @@ async function handleMessage(message, sender) {
       };
     }
     case 'SV_GET_CUSTOM_PSL':
+      if (!isExtensionPage(sender)) throw new Error('仅扩展页面可执行该操作');
       await customPslReady;
       return { ok: true, rules: customPslRuleCount() };
     case 'SV_SET_CUSTOM_PSL': {
@@ -5876,6 +6213,8 @@ async function handleMessage(message, sender) {
       for (const key of [
         'autoFill',
         'autoOpenOnFocus',
+        'autoFillOnPageLoad',
+        'onboardingDone',
         'allowSequenceSubmit',
         'privacyShieldOnBlur',
         'savePrompt',
@@ -5890,6 +6229,20 @@ async function handleMessage(message, sender) {
         's3AutoBackup',
       ]) {
         if (patch[key] !== undefined) next[key] = Boolean(patch[key]);
+      }
+      if (patch.autoFillPageLoadHosts !== undefined) {
+        if (!Array.isArray(patch.autoFillPageLoadHosts)) {
+          throw new Error('页面加载自动填充白名单格式无效');
+        }
+        const cleanedHosts = [];
+        for (const item of patch.autoFillPageLoadHosts) {
+          const host = normalizeHost(item);
+          if (!host) continue;
+          if (!isValidHost(host)) throw new Error(`无效的主机名：${String(item)}`);
+          if (!cleanedHosts.includes(host)) cleanedHosts.push(host);
+        }
+        if (cleanedHosts.length > 200) throw new Error('页面加载自动填充白名单最多 200 个');
+        next.autoFillPageLoadHosts = cleanedHosts;
       }
       if (patch.isolatedDomains !== undefined) {
         if (!Array.isArray(patch.isolatedDomains)) {
@@ -6007,6 +6360,13 @@ async function initialize() {
   await getSettings();
   const stored = await readLocal(STORAGE.settings, null);
   if (!stored) await writeLocal(STORAGE.settings, DEFAULT_SETTINGS);
+  try {
+    if (chrome.sidePanel?.setPanelBehavior) {
+      await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false });
+    }
+  } catch {
+    /* Chromium older than 114 has no side panel API */
+  }
   await chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
   await chrome.alarms.create(SYNC_ALARM_NAME, { periodInMinutes: 1 });
   for (const provider of BACKUP_PROVIDERS) await scheduleProviderAutoBackup(provider);
@@ -6053,8 +6413,14 @@ function safeInitialize() {
   return initializePromise;
 }
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener((details) => {
   safeInitialize();
+  if (details?.reason === 'install') {
+    // First run: open the setup / onboarding page.
+    chrome.tabs
+      ?.create({ url: chrome.runtime.getURL('src/options/options.html#onboarding') })
+      .catch(() => {});
+  }
 });
 
 chrome.runtime.onStartup.addListener(() => {
@@ -6164,7 +6530,18 @@ chrome.commands.onCommand.addListener((command) => {
     void lockVault({ broadcast: true }).catch(() => {});
     return;
   }
-  if (command === 'open-popup') {
+  if (command === 'open-generator') {
+    void (async () => {
+      try {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (tab?.id) await chrome.tabs.sendMessage(tab.id, { type: 'SV_GENERATE_SHORTCUT' });
+      } catch {
+        /* active tab has no content script */
+      }
+    })();
+    return;
+  }
+  if (command === 'open-popup' || command === 'search-vault') {
     void (async () => {
       try {
         await chrome.action.openPopup();
@@ -6180,11 +6557,16 @@ chrome.commands.onCommand.addListener((command) => {
     })();
     return;
   }
-  if (command !== 'fill-login') return;
+  if (command !== 'fill-login' && command !== 'fill-password' && command !== 'fill-totp') return;
   void (async () => {
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (tab?.id) await chrome.tabs.sendMessage(tab.id, { type: 'SV_FILL_SHORTCUT' });
+      if (tab?.id) {
+        await chrome.tabs.sendMessage(tab.id, {
+          type: 'SV_FILL_SHORTCUT',
+          mode: command === 'fill-password' ? 'password' : command === 'fill-totp' ? 'totp' : 'login',
+        });
+      }
     } catch {
       /* active tab has no content script (chrome:// etc.) */
     }

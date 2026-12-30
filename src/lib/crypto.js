@@ -28,6 +28,7 @@ export const KDF_HASH = 'SHA-512';
 export const KDF_LEGACY_HASH = 'SHA-256';
 export const KDF_ITERATIONS = 310_000;
 export const KDF_MIN_ITERATIONS = 100_000;
+export const KDF_MAX_ITERATIONS = 5_000_000;
 export const KDF_SALT_BYTES = 32;
 export const AES_KEY_BITS = 256;
 export const VAULT_VERSION = 1;
@@ -334,7 +335,10 @@ export async function deriveKeyFromKdf(password, kdf = {}) {
   return deriveKey(
     password,
     kdf.salt,
-    Math.max(KDF_MIN_ITERATIONS, Number(kdf.iterations) || KDF_ITERATIONS),
+    Math.min(
+      KDF_MAX_ITERATIONS,
+      Math.max(1, Math.floor(Number(kdf.iterations) || KDF_ITERATIONS)),
+    ),
     kdf.hash === 'SHA-512' ? 'SHA-512' : KDF_LEGACY_HASH,
   );
 }

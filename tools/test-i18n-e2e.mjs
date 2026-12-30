@@ -4,6 +4,7 @@ import path from 'node:path';
 import { chromium } from 'playwright';
 
 const root = path.resolve(import.meta.dirname, '..');
+fs.mkdirSync(path.join(root, '.tmp', 'screenshots'), { recursive: true });
 const syncDir = path.join(root, '.tmp-host', 'i18n-data');
 fs.rmSync(syncDir, { recursive: true, force: true });
 fs.mkdirSync(syncDir, { recursive: true });
@@ -65,7 +66,7 @@ try {
   const popup = await context.newPage();
   await popup.goto(`chrome-extension://${extensionId}/src/popup/popup.html`);
   await popup.waitForTimeout(800);
-  await popup.screenshot({ path: path.join(root, 'docs', 'i18n-popup-en.png') });
+  await popup.screenshot({ path: path.join(root, '.tmp', 'screenshots', 'i18n-popup-en.png') });
   const popupText = await popup.locator('body').innerText();
   result.popup = {
     hasAddAccount: popupText.includes('Add account'),
@@ -119,7 +120,7 @@ try {
       hasManage: panelText.includes('Manage vault'),
       leftoverSample: (panelText.match(/[\u4e00-\u9fff]{2,}/g) || []).slice(0, 8),
     };
-    await page.screenshot({ path: path.join(root, 'docs', 'i18n-content-en.png') });
+    await page.screenshot({ path: path.join(root, '.tmp', 'screenshots', 'i18n-content-en.png') });
   }
 
   result.pass =
@@ -140,3 +141,4 @@ try {
   await context.close();
   server.close();
 }
+if (!result.pass) process.exitCode = 1;

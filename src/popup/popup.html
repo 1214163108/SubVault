@@ -17,6 +17,11 @@
           </div>
         </div>
         <div class="top-actions">
+          <button id="sidePanelBtn" class="icon-btn" type="button" title="在侧边栏打开">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path fill="currentColor" d="M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5Zm2 0v14h8V5H6Zm10 0v14h2V5h-2Z" />
+            </svg>
+          </button>
           <button id="lockBtn" class="icon-btn" type="button" title="锁定密码库" hidden>
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path fill="currentColor" d="M7 10V8a5 5 0 0 1 10 0v2h1a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h1Zm2 0h6V8a3 3 0 0 0-6 0v2Z" />
@@ -169,6 +174,11 @@
             </div>
 
           
+
+          <label class="vault-switch-row" id="vaultSwitchRow" hidden>
+            <span>密码库</span>
+            <select id="vaultSwitchSelect" aria-label="切换密码库"></select>
+          </label>
 
           <div class="popup-tabs" role="tablist" aria-label="弹窗视图">
             <button class="popup-tab active" type="button" role="tab" id="popupTabSite" aria-controls="popupPanelSite" aria-selected="true" data-popup-tab="site">本站</button>

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { chromium } from 'playwright';
 
 const root = path.resolve(import.meta.dirname, '..');
+fs.mkdirSync(path.join(root, '.tmp', 'screenshots'), { recursive: true });
 const syncDir = path.join(root, '.tmp-host', 'sync-trigger-data');
 fs.rmSync(syncDir, { recursive: true, force: true });
 fs.mkdirSync(syncDir, { recursive: true });
@@ -27,6 +28,12 @@ try {
   const extensionId = worker.url().split('/')[2];
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/src/options/options.html`);
+  // v2.9.0 opens an onboarding tab on a fresh install; close it and keep this
+  // page in the foreground so full-page screenshots are not throttled.
+  for (const other of context.pages()) {
+    if (other !== page) await other.close().catch(() => {});
+  }
+  await page.bringToFront();
   await page.waitForFunction(() => Boolean(window.chrome?.runtime?.id));
   await page.evaluate(() =>
     chrome.runtime.sendMessage({ type: 'SV_SETUP', password: 'SubVault-Test-2026!Qm7#' }),
@@ -83,7 +90,7 @@ try {
   result.checks.persistedTime = await page.locator('#syncScheduleTime').inputValue();
   result.checks.persistedInterval = await page.locator('#syncIntervalMinutes').inputValue();
 
-  await page.screenshot({ path: path.join(root, 'docs', 'sync-triggers.png'), fullPage: true });
+  await page.screenshot({ path: path.join(root, '.tmp', 'screenshots', 'sync-triggers.png'), fullPage: true });
 
   const expected = {
     intervalRowVisible: true,

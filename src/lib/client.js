@@ -34,20 +34,6 @@ export function formatDateTime(timestamp) {
   }
 }
 
-export function formatDate(timestamp) {
-  const value = Number(timestamp);
-  if (!Number.isFinite(value) || value <= 0) return '—';
-  try {
-    return new Intl.DateTimeFormat(formatLocale(), {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(new Date(value));
-  } catch {
-    return new Date(value).toLocaleDateString(formatLocale());
-  }
-}
-
 export function relativeDays(timestamp) {
   const value = Number(timestamp);
   if (!Number.isFinite(value) || value <= 0) return null;
@@ -232,7 +218,11 @@ export function faviconUrl(host, size = 32) {
   if (!host) return '';
   try {
     if (!chrome?.runtime?.getURL) return '';
-    const origin = /^https?:\/\//i.test(host) ? host : `https://${host}`;
+    const text = String(host).trim();
+    if (!text) return '';
+    const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(text);
+    if (hasScheme && !/^https?:\/\//i.test(text)) return '';
+    const origin = hasScheme ? text : `https://${text}`;
     const parsed = new URL(origin);
     if (!/^https?:$/.test(parsed.protocol)) return '';
     return chrome.runtime.getURL(

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { chromium } from 'playwright';
 
 const root = path.resolve(import.meta.dirname, '..');
+fs.mkdirSync(path.join(root, '.tmp', 'screenshots'), { recursive: true });
 const syncDir = path.join(root, '.tmp-host', 'save-data');
 fs.rmSync(syncDir, { recursive: true, force: true });
 fs.mkdirSync(syncDir, { recursive: true });
@@ -109,7 +110,7 @@ try {
   await page.waitForTimeout(4200);
 
   const createBanner = await submitForm(page, 'new-user', 'new-password');
-  await page.screenshot({ path: path.join(root, 'docs', 'save-banner.png') });
+  await page.screenshot({ path: path.join(root, '.tmp', 'screenshots', 'save-banner.png') });
 
   await page.evaluate(() => {
     for (let index = 0; index < 3; index += 1) {
@@ -223,7 +224,7 @@ try {
   ) {
     throw new Error(`center position failed: ${JSON.stringify(center)}`);
   }
-  await page.screenshot({ path: path.join(root, 'docs', 'save-banner-center.png') });
+  await page.screenshot({ path: path.join(root, '.tmp', 'screenshots', 'save-banner-center.png') });
 
   await page.setViewportSize({ width: 800, height: 500 });
   await page.waitForTimeout(300);

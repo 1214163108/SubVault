@@ -36,11 +36,11 @@ cd SubVault
 ## 3. 安装依赖
 
 ```bash
-npm install
+pnpm install --frozen-lockfile   # 或 npm install（仓库带 pnpm-lock.yaml）
 npx playwright install chromium
 ```
 
-`npm install` 会装 `playwright@1.50.0` 和 `@playwright/test@1.50.0`（版本已锁定）。
+依赖会装 `playwright@1.50.0` 和 `@playwright/test@1.50.0`（版本已锁定）。
 `npx playwright install chromium` 下载 E2E 用的 Chromium——**这是必须的**，E2E 全部基于
 Playwright 自带的 Chromium，而不是你系统里的 Chrome。
 
@@ -67,13 +67,18 @@ for f in tests/*.test.js; do node --test "$f"; done
 ### 静态检查（改完代码先跑这个）
 
 ```bash
-node tools/verify-manifest.mjs
-node tools/check-dom.mjs
-node tools/check-i18n.mjs
+node tools/run-regression.mjs --phase=static
+# 等价于依次运行：
+#   node tools/lint.mjs           语法 + 危险模式 + 相对 import 检查
+#   node tools/check-i18n.mjs     HTML 文案是否有英文翻译
+#   node tools/verify-manifest.mjs
+#   node tools/check-dom.mjs
+#   node tools/check-consistency.mjs  通知分类 / 默认设置键一致性
 ```
 
 `check-i18n.mjs` 会检查 HTML 里的中文是否都有英文翻译——**新增界面文案必须同步加进
-`src/lib/i18n-en.js`**，否则这里会失败。
+`src/lib/i18n-en.js`**，否则这里会失败。`check-consistency.mjs` 会比对
+`notify.js` 的分类与内容脚本内联的 `NOTIFY_KEYS` / `DEFAULTS`，防止多份定义漂移。
 
 ### E2E 测试（真实 Chromium，每个 30–120 秒）
 
@@ -87,12 +92,37 @@ node tools/test-save-prompt-e2e.mjs
 全部跑一遍：
 
 ```bash
-bash tools/run-regression.sh
+node tools/run-regression.mjs              # 静态检查 + 单元测试 + 全部 E2E
+node tools/run-regression.mjs --phase=unit # 只跑单元测试
+node tools/run-regression.mjs --phase=e2e  # 只跑 E2E
+node tools/run-regression.mjs --only=popover,lock-config --timeout=300
 ```
 
-脚本会把结果汇总成 `TOTAL FAILURES: N`，日志在 `.tmp-reg-<name>.log`。
+脚本会串行执行、按项输出 PASS/FAIL/TIMEOUT，并生成
+`.tmp-regression/report.json` 与 `report.md`（可用 `--report-dir` 改目录，`--list` 列出全部用例）。
+`pnpm test:e2e` 等价于 `node tools/run-regression.mjs --phase=e2e`，不再使用会挂起的老 Playwright CLI 配置。
 
-**重要**：E2E 会截图覆盖 `docs/*.png`，跑完记得 `git checkout -- docs/` 还原。
+E2E 截图现在写入 `.tmp/screenshots/`，**不会**再覆盖 `docs/` 里的文档图片。
+
+### 清理本地临时文件
+
+测试副本、日志与历史安装包默认一直累积在根目录 `.tmp*` 与 `dist/`：
+
+```bash
+node tools/clean-tmp.mjs                    # 试运行（默认不删除）
+node tools/clean-tmp.mjs --apply            # 删除根目录 .tmp* 临时副本/日志
+node tools/clean-tmp.mjs --days=7 --apply   # 只删 7 天未改动的
+node tools/clean-tmp.mjs --dist-keep=2 --apply  # 每类安装包只留最新 2 个版本
+```
+
+`--apply` 只作用于根目录 `.tmp*` 与（指定 `--dist-keep` 时）`dist/` 里的旧版本 zip 和校验文件，
+不会碰 `data/`、`src/`、`docs/` 或真实同步数据。
+
+### 持续集成
+
+- `.github/workflows/build.yml`：PR / push 到 main 时跑静态检查 + 单元测试，并做两次打包校验可复现性。
+- `.github/workflows/e2e-nightly.yml`：每天定时（也可手动触发）在 Windows runner 上跑完整 E2E 并上传报告。
+  需要推送仓库的账号有 `workflow` scope。
 
 ### 需要同步宿主的测试
 
@@ -159,6 +189,11 @@ python tools/package_host.py       # → dist/subvault-sync-host-<version>.zip
 ```
 
 打包是确定性的：同样的源码永远得到同样的 SHA-256，可用来核对两台电脑的构建是否一致。
+
+扩展 ID 的签名私钥不在仓库里：`node tools/make-extension-key.mjs` 会把它保存在
+`%USERPROFILE%\.subvault\extension-private-key.pem`（可用 `SUBVAULT_KEY_PATH` 覆盖），
+只把公钥写进 `manifest.json` 的 `key` 字段。旧版本遗留在 `native-host/` 下的私钥会被自动迁移出去；
+**不要把私钥提交到仓库或打进发布包**。
 
 ## 8. 换电脑时的注意事项
 

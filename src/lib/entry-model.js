@@ -10,6 +10,7 @@ import { entryTime } from './merge.js';
 import {
   isValidHost,
   normalizeHost,
+  normalizeMatchDetection,
   normalizePort,
   parseHttpUrl,
 } from './domain.js';
@@ -19,6 +20,11 @@ import {
   normalizeTotpSecret,
   parseOtpAuthUri,
 } from './totp.js';
+
+export const ENTRY_KINDS = ['login', 'note', 'ssh', 'identity', 'card', 'apikey'];
+export const CUSTOM_FIELD_TYPES = ['text', 'url', 'date', 'otp', 'password'];
+/** Total attachment budget per entry (the documented value: 1 MB). */
+export const ATTACHMENT_TOTAL_BYTES = 1024 * 1024;
 
 export const LIMITS = {
   entries: 5000,
@@ -97,7 +103,18 @@ export function normalizeCustomFields(input) {
     const key = label.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    fields.push({ label, value, secret: Boolean(raw.secret) });
+    const requestedType = String(raw.type || '').trim();
+    const type = CUSTOM_FIELD_TYPES.includes(requestedType)
+      ? requestedType
+      : raw.secret
+        ? 'password'
+        : 'text';
+    fields.push({
+      label,
+      value,
+      type,
+      secret: Boolean(raw.secret) || type === 'password',
+    });
     if (fields.length >= LIMITS.customFields) break;
   }
   return fields;
@@ -159,18 +176,31 @@ const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
  * (without the data: prefix). Bounded per file and per entry so one entry can
  * never blow the local storage budget.
  */
-export function normalizeAttachments(input) {
+export function normalizeAttachments(input, options = {}) {
   if (!Array.isArray(input)) return [];
+  const strict = Boolean(options.strict);
+  const totalLimit = Number.isFinite(Number(options.maxTotalBytes))
+    ? Number(options.maxTotalBytes)
+    : ATTACHMENT_TOTAL_BYTES;
   const list = [];
   let total = 0;
   for (const raw of input) {
     if (!raw || typeof raw !== 'object') continue;
-    if (list.length >= LIMITS.attachments) break;
+    if (list.length >= LIMITS.attachments) {
+      if (strict) throw new Error(`附件最多只能添加 ${LIMITS.attachments} 个`);
+      break;
+    }
     const data = String(raw.data ?? '').replace(/^data:[^,]*,/, '').trim();
-    if (!data || data.length > Math.ceil(LIMITS.attachmentBytes / 3) * 4 + 4) continue;
-    if (!BASE64_RE.test(data)) continue;
+    const tooBig = !data || data.length > Math.ceil(LIMITS.attachmentBytes / 3) * 4 + 4;
+    if (tooBig || !BASE64_RE.test(data)) {
+      if (strict) throw new Error(`单个附件不能超过 ${Math.round(LIMITS.attachmentBytes / 1024)} KB 或格式无效`);
+      continue;
+    }
     const approxBytes = Math.floor((data.length * 3) / 4);
-    if (total + approxBytes > LIMITS.attachmentBytes * 4) continue;
+    if (total + approxBytes > totalLimit) {
+      if (strict) throw new Error(`附件总大小不能超过 ${Math.round(totalLimit / 1024)} KB`);
+      continue;
+    }
     const name = clampText(raw.name || 'file', LIMITS.attachmentName).replace(/[\u0000-\u001f]/g, '').trim() || 'file';
     const mimeRaw = String(raw.mime || raw.type || 'application/octet-stream').trim().toLowerCase();
     const mime = ATTACHMENT_MIME_RE.test(mimeRaw) ? mimeRaw : 'application/octet-stream';
@@ -211,16 +241,29 @@ export function normalizeExtraUrls(input, primaryHost = '', primaryPort = '') {
   return urls;
 }
 
-export function normalizeEntryInput(input, hostOverride = '') {
+export function normalizeEntryInput(input, hostOverride = '', options = {}) {
+  const kindRaw = String(input.kind || 'login').trim();
+  const kind = ENTRY_KINDS.includes(kindRaw) ? kindRaw : 'login';
+  const isLogin = kind === 'login';
   const rawHostInput = String(input.host || hostOverride || '').trim();
   const parsedHost = parseHttpUrl(rawHostInput);
   const host = normalizeHost(parsedHost?.hostname || rawHostInput);
-  if (!isValidHost(host)) throw new Error('网站域名无效');
+  if (isLogin && !isValidHost(host)) throw new Error('网站域名无效');
+  if (!isLogin && rawHostInput && !isValidHost(host)) throw new Error('网站域名无效');
 
   const password = String(input.password ?? '');
   const passkey = normalizePasskey(input.passkey);
-  if (!password && !passkey) throw new Error('密码不能为空');
+  if (isLogin && !password && !passkey) throw new Error('密码不能为空');
   if (password.length > LIMITS.password) throw new Error('密码过长');
+  if (!isLogin) {
+    const hasContent =
+      password ||
+      passkey ||
+      String(input.notes ?? '').trim() ||
+      (Array.isArray(input.customFields) && input.customFields.length > 0) ||
+      (Array.isArray(input.attachments) && input.attachments.length > 0);
+    if (!hasContent) throw new Error('请至少填写密码、备注或自定义字段之一');
+  }
 
   const rawTotp = String(input.totpSecret ?? '').trim();
   let totpSecret = '';
@@ -260,7 +303,9 @@ export function normalizeEntryInput(input, hostOverride = '') {
   const url = parsedUrl ? parsedUrl.href.slice(0, LIMITS.url) : `https://${host}/`;
 
   return {
-    title: clampText(input.title, LIMITS.title).trim() || host,
+    kind,
+    matchDetection: normalizeMatchDetection(input.matchDetection),
+    title: clampText(input.title, LIMITS.title).trim() || host || '未命名条目',
     host,
     port,
     username: clampText(input.username, LIMITS.username).trim(),
@@ -284,13 +329,15 @@ export function normalizeEntryInput(input, hostOverride = '') {
     customFields: normalizeCustomFields(input.customFields),
     expiresAt: normalizeExpiresAt(input.expiresAt),
     requireReauth: Boolean(input.requireReauth),
-    attachments: normalizeAttachments(input.attachments),
+    attachments: normalizeAttachments(input.attachments, options),
   };
 }
 
 export function safeEntry(entry) {
   return {
     id: entry.id,
+    kind: ENTRY_KINDS.includes(entry.kind) ? entry.kind : 'login',
+    matchDetection: normalizeMatchDetection(entry.matchDetection),
     title: entry.title,
     host: entry.host,
     port: entry.port || '',

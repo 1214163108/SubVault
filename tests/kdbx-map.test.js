@@ -30,7 +30,7 @@ test('mapKdbxEntry keeps folder, tags, custom fields and attachment names', () =
       'Account ID': 'A-42',
     },
     tags: ['work', 'mail'],
-    binaries: new Map([['recovery-codes.txt', { ref: 'abc' }]]),
+    binaries: new Map([['recovery-codes.txt', { value: new Uint8Array([104, 105]) }]]),
     lastModTime: 1700000000000,
   });
   const row = mapKdbxEntry(entry, { groupPath: 'Work/Email' });
@@ -41,8 +41,38 @@ test('mapKdbxEntry keeps folder, tags, custom fields and attachment names', () =
   assert.deepEqual(row.tags, ['work', 'mail']);
   assert.equal(row.passwordChangedAt, 1700000000000);
   assert.match(row.notes, /Primary mailbox/);
-  assert.match(row.notes, /Account ID: A-42/);
-  assert.match(row.notes, /recovery-codes\.txt/);
+  assert.doesNotMatch(row.notes, /Account ID/);
+  assert.deepEqual(row.customFields, [
+    { label: 'Account ID', value: 'A-42', type: 'text', secret: false },
+  ]);
+  assert.equal(row.attachments.length, 1);
+  assert.equal(row.attachments[0].name, 'recovery-codes.txt');
+  assert.equal(row.attachments[0].mime, 'application/octet-stream');
+  assert.equal(row.attachments[0].data, Buffer.from('hi').toString('base64'));
+});
+
+test('mapKdbxEntry prefers structured sv_custom_fields and reports skipped attachments', () => {
+  const row = mapKdbxEntry(
+    fakeEntry({
+      fields: {
+        Password: 'x',
+        URL: 'https://example.com',
+        'Account ID': 'legacy-value',
+        sv_custom_fields: JSON.stringify([
+          { label: 'Recovery email', value: 'r@example.com', type: 'text' },
+          { label: 'PIN', value: '1234', secret: true },
+        ]),
+      },
+      binaries: new Map([['huge.bin', { value: new Uint8Array(300 * 1024) }]]),
+    }),
+  );
+  assert.deepEqual(row.customFields.map((f) => [f.label, f.type, f.secret]), [
+    ['Recovery email', 'text', false],
+    ['PIN', 'password', true],
+  ]);
+  assert.equal(row.attachments.length, 0);
+  assert.match(row.notes, /附件（超出大小限制，未导入）/);
+  assert.match(row.notes, /huge\.bin/);
 });
 
 test('mapKdbxEntry maps passkey metadata without exposing it in notes', () => {

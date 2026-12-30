@@ -22,7 +22,13 @@ const STANDARD_FIELDS = new Set([
   'passkey_rp_id',
   'passkey_username',
   'passkey_note',
+  'sv_custom_fields',
+  'sv_attachment_meta',
 ]);
+
+const ATTACHMENT_MAX_BYTES = 256 * 1024;
+const ATTACHMENT_TOTAL_BYTES = 1024 * 1024;
+const ATTACHMENT_MAX_COUNT = 10;
 
 const MAX_HISTORY = 5;
 const MAX_NOTES = 5000;
@@ -118,6 +124,118 @@ function customFieldLines(entry) {
   return lines;
 }
 
+function structuredCustomFields(entry) {
+  const raw = kdbxFieldText(entry, 'sv_custom_fields').trim();
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((item) => item && typeof item === 'object' && item.label && item.value)
+          .map((item) => ({
+            label: String(item.label).slice(0, 100),
+            value: String(item.value).slice(0, 2000),
+            type: ['text', 'url', 'date', 'otp', 'password'].includes(item.type)
+              ? item.type
+              : item.secret
+                ? 'password'
+                : 'text',
+            secret: Boolean(item.secret) || item.type === 'password',
+          }));
+      }
+    } catch {
+      /* fall through to plain field mapping */
+    }
+  }
+  const fields = [];
+  const map = entry?.fields;
+  if (!map || typeof map.forEach !== 'function') return fields;
+  map.forEach((value, key) => {
+    if (STANDARD_FIELDS.has(key)) return;
+    const text =
+      typeof value === 'string'
+        ? value
+        : typeof value?.getText === 'function'
+          ? value.getText()
+          : '';
+    if (!text) return;
+    fields.push({
+      label: String(key).slice(0, 100),
+      value: String(text).slice(0, 2000),
+      type: 'text',
+      secret: false,
+    });
+  });
+  return fields;
+}
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  if (typeof btoa === 'function') return btoa(binary);
+  return Buffer.from(bytes).toString('base64');
+}
+
+function binaryToBytes(value) {
+  let raw = value;
+  if (raw && typeof raw === 'object' && raw.value !== undefined && raw.value !== null) {
+    raw = raw.value;
+  }
+  if (!raw) return null;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (ArrayBuffer.isView(raw)) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  if (typeof raw.getBinary === 'function') {
+    try {
+      return new Uint8Array(raw.getBinary());
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function structuredAttachments(entry) {
+  const attachments = [];
+  const skipped = [];
+  const binaries = entry?.binaries;
+  if (!binaries || typeof binaries.forEach !== 'function') {
+    return { attachments, skipped };
+  }
+  let meta = {};
+  try {
+    const parsed = JSON.parse(kdbxFieldText(entry, 'sv_attachment_meta') || '{}');
+    if (parsed && typeof parsed === 'object') meta = parsed;
+  } catch {
+    meta = {};
+  }
+  let total = 0;
+  binaries.forEach((value, name) => {
+    const label = String(name || 'file').slice(0, 200);
+    const bytes = binaryToBytes(value);
+    if (!bytes || !bytes.length) return;
+    if (
+      attachments.length >= ATTACHMENT_MAX_COUNT ||
+      bytes.length > ATTACHMENT_MAX_BYTES ||
+      total + bytes.length > ATTACHMENT_TOTAL_BYTES
+    ) {
+      skipped.push(label);
+      return;
+    }
+    total += bytes.length;
+    const mime =
+      typeof meta[label] === 'string' && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(meta[label])
+        ? meta[label]
+        : 'application/octet-stream';
+    attachments.push({ name: label, mime, data: bytesToBase64(bytes) });
+  });
+  return { attachments, skipped };
+}
+
 function attachmentNames(entry) {
   const names = [];
   const binaries = entry?.binaries;
@@ -173,10 +291,15 @@ export function mapKdbxEntry(entry, options = {}) {
   const title = kdbxFieldText(entry, 'Title').trim() || host;
   const username = kdbxFieldText(entry, 'UserName').trim();
   const notes = [kdbxFieldText(entry, 'Notes').trim()];
-  const custom = customFieldLines(entry);
-  if (custom.length) notes.push(`自定义字段\n${custom.join('\n')}`);
-  const attachments = attachmentNames(entry);
-  if (attachments.length) notes.push(`附件（仅记录名称）\n${attachments.join(', ')}`);
+  const customFields = structuredCustomFields(entry);
+  if (!customFields.length) {
+    const custom = customFieldLines(entry);
+    if (custom.length) notes.push(`自定义字段\n${custom.join('\n')}`);
+  }
+  const { attachments, skipped: skippedAttachments } = structuredAttachments(entry);
+  if (skippedAttachments.length) {
+    notes.push(`附件（超出大小限制，未导入）\n${skippedAttachments.join(', ')}`);
+  }
 
   const row = {
     title: title.slice(0, 200),
@@ -192,6 +315,8 @@ export function mapKdbxEntry(entry, options = {}) {
     folder: String(options.groupPath || '').slice(0, 80),
     passwordChangedAt: timeValue(entry?.times?.lastModTime),
     history: mapHistory(entry),
+    customFields,
+    attachments,
     source: 'kdbx',
   };
 

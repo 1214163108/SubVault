@@ -50,7 +50,7 @@ export function shareableEntry(entry) {
  */
 export async function createSharePackage(entries, options = {}) {
   const password = String(options.password || '');
-  if (password.length < 8) throw new Error('分享密码至少需要 8 个字符');
+  if (password.length < 12) throw new Error('分享密码至少需要 12 个字符');
   const keyFileBase64 = String(options.keyFileBase64 || '');
   const list = (Array.isArray(entries) ? entries : []).map(shareableEntry).filter(
     (entry) => entry.host && entry.password,

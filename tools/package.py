@@ -13,13 +13,11 @@ EXCLUDE_FILES = {
     "Dockerfile",
     "REVIEWER.md",
     "PRIVACY.md",
-    "优化方案2026年11月12日.md",
     "package.json",
     "package-lock.json",
     "playwright.config.js",
     "pnpm-lock.yaml",
     "psl.dat",
-    "README.md.txt",
 }
 
 

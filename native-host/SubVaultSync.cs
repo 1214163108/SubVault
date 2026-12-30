@@ -21,15 +21,51 @@ namespace SubVaultSync
             }
             catch (Exception error)
             {
+                WriteHostErrorLog(error);
+            }
+        }
+
+        private const long HostErrorLogMaxBytes = 256 * 1024;
+        private const int HostErrorLogMaxChars = 8000;
+
+        private static string SanitizeHostError(string text)
+        {
+            if (String.IsNullOrEmpty(text)) return "";
+            text = Regex.Replace(text, @"(?i)(Authorization\s*[:=]\s*(?:Basic|Bearer)\s+)[A-Za-z0-9+/=._~-]+", "$1[REDACTED]");
+            text = Regex.Replace(text, @"(?i)(\bhttps?://)([^/\s:@]+):([^/\s@]+)@", "$1[REDACTED]@");
+            text = Regex.Replace(text, @"(?i)(password|passwd|pwd|passphrase|secret|token|api[_-]?key|access[_-]?key|secret[_-]?key|authorization)(\s*[""']?\s*[:=]\s*[""']?)([^\s,;""'&}]+)", "$1$2[REDACTED]");
+            return text;
+        }
+
+        private static void WriteHostErrorLog(Exception error)
+        {
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "SubVaultSync");
+                Directory.CreateDirectory(dir);
+                string path = Path.Combine(dir, "host-error.log");
+                string rotated = path + ".1";
                 try
                 {
-                    File.WriteAllText(
-                        Path.Combine(Path.GetTempPath(), "SubVaultSync-host-error.log"),
-                        error.ToString());
+                    if (File.Exists(path) && new FileInfo(path).Length > HostErrorLogMaxBytes)
+                    {
+                        if (File.Exists(rotated)) File.Delete(rotated);
+                        File.Move(path, rotated);
+                    }
                 }
                 catch
                 {
                 }
+                string body = SanitizeHostError(error == null ? "" : error.ToString());
+                if (body.Length > HostErrorLogMaxChars) body = body.Substring(0, HostErrorLogMaxChars);
+                string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + body + Environment.NewLine;
+                if (line.Length > (int)HostErrorLogMaxBytes) line = line.Substring(0, (int)HostErrorLogMaxBytes);
+                File.AppendAllText(path, line);
+            }
+            catch
+            {
             }
         }
     }
@@ -327,6 +363,7 @@ namespace SubVaultSync
         {
             public int Status;
             public string ETag = "";
+            public string Location = "";
             public byte[] Body = new byte[0];
         }
 
@@ -362,57 +399,82 @@ namespace SubVaultSync
             return WebDavEndpoint(config.ContainsKey("url") ? Convert.ToString(config["url"]) : "", VaultKeyFrom(message));
         }
 
+        private static bool WebDavRedirectAllowed(Uri from, Uri to)
+        {
+            if (!to.IsAbsoluteUri || String.IsNullOrEmpty(to.Host)) return false;
+            if (to.Scheme != "https" && !(to.Scheme == "http" && to.IsLoopback)) return false;
+            return String.Equals(from.Host, to.Host, StringComparison.OrdinalIgnoreCase)
+                && from.Port == to.Port
+                && String.Equals(from.Scheme, to.Scheme, StringComparison.OrdinalIgnoreCase);
+        }
+
         private static WebDavResult WebDavRequest(string method, string endpoint, string user, string password, byte[] body, Dictionary<string, string> headers)
         {
-            var request = (HttpWebRequest)WebRequest.Create(endpoint);
-            request.Method = method;
-            request.Timeout = 20000;
-            request.ReadWriteTimeout = 20000;
-            request.AllowAutoRedirect = true;
-            request.MaximumAutomaticRedirections = 5;
-            request.UserAgent = "SubVaultSync/1.1";
-            request.Proxy = null;
-            if (!String.IsNullOrEmpty(user) || !String.IsNullOrEmpty(password))
+            Uri current = new Uri(endpoint);
+            for (int hop = 0; ; hop++)
             {
-                request.Headers["Authorization"] = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes(user + ":" + password));
-            }
-            string contentType = body != null ? "application/json" : null;
-            if (headers != null)
-            {
-                foreach (var pair in headers)
+                var request = (HttpWebRequest)WebRequest.Create(current);
+                request.Method = method;
+                request.Timeout = 20000;
+                request.ReadWriteTimeout = 20000;
+                request.AllowAutoRedirect = false;
+                request.UserAgent = "SubVaultSync/1.1";
+                request.Proxy = null;
+                if (!String.IsNullOrEmpty(user) || !String.IsNullOrEmpty(password))
                 {
-                    if (String.Equals(pair.Key, "Accept", StringComparison.OrdinalIgnoreCase)) request.Accept = pair.Value;
-                    else if (String.Equals(pair.Key, "Content-Type", StringComparison.OrdinalIgnoreCase)) contentType = pair.Value;
-                    else if (String.Equals(pair.Key, "Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
-                    else if (String.Equals(pair.Key, "User-Agent", StringComparison.OrdinalIgnoreCase)) request.UserAgent = pair.Value;
-                    else if (String.Equals(pair.Key, "Referer", StringComparison.OrdinalIgnoreCase)) request.Referer = pair.Value;
-                    else request.Headers[pair.Key] = pair.Value;
+                    request.Headers["Authorization"] = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes(user + ":" + password));
                 }
-            }
-            if (body != null)
-            {
-                request.ContentType = String.IsNullOrEmpty(contentType) ? "application/json" : contentType;
-                request.ContentLength = body.Length;
-                using (var stream = request.GetRequestStream()) stream.Write(body, 0, body.Length);
-            }
-            try
-            {
-                using (var response = (HttpWebResponse)request.GetResponse())
+                string contentType = body != null ? "application/json" : null;
+                if (headers != null)
                 {
-                    return ReadWebDavResponse(response);
+                    foreach (var pair in headers)
+                    {
+                        if (String.Equals(pair.Key, "Accept", StringComparison.OrdinalIgnoreCase)) request.Accept = pair.Value;
+                        else if (String.Equals(pair.Key, "Content-Type", StringComparison.OrdinalIgnoreCase)) contentType = pair.Value;
+                        else if (String.Equals(pair.Key, "Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                        else if (String.Equals(pair.Key, "User-Agent", StringComparison.OrdinalIgnoreCase)) request.UserAgent = pair.Value;
+                        else if (String.Equals(pair.Key, "Referer", StringComparison.OrdinalIgnoreCase)) request.Referer = pair.Value;
+                        else request.Headers[pair.Key] = pair.Value;
+                    }
                 }
-            }
-            catch (WebException error)
-            {
-                var response = error.Response as HttpWebResponse;
-                if (response == null) throw new InvalidOperationException("WebDAV 请求失败：" + error.Message);
-                using (response) return ReadWebDavResponse(response);
+                if (body != null)
+                {
+                    request.ContentType = String.IsNullOrEmpty(contentType) ? "application/json" : contentType;
+                    request.ContentLength = body.Length;
+                    using (var stream = request.GetRequestStream()) stream.Write(body, 0, body.Length);
+                }
+                WebDavResult result;
+                try
+                {
+                    using (var response = (HttpWebResponse)request.GetResponse())
+                    {
+                        result = ReadWebDavResponse(response);
+                    }
+                }
+                catch (WebException error)
+                {
+                    var response = error.Response as HttpWebResponse;
+                    if (response == null) throw new InvalidOperationException("WebDAV 请求失败：" + error.Message);
+                    using (response) result = ReadWebDavResponse(response);
+                }
+                bool isRedirect = result.Status == 301 || result.Status == 302 || result.Status == 303 || result.Status == 307 || result.Status == 308;
+                if (!isRedirect || String.IsNullOrEmpty(result.Location)) return result;
+                if (hop >= 5) throw new InvalidOperationException("WebDAV 重定向次数过多");
+                Uri next;
+                if (!Uri.TryCreate(current, result.Location, out next) || !WebDavRedirectAllowed(current, next))
+                    throw new InvalidOperationException("WebDAV 重定向被拒绝：只允许同主机 HTTPS 跳转");
+                current = next;
+                if (result.Status == 303)
+                {
+                    method = "GET";
+                    body = null;
+                }
             }
         }
 
         private static WebDavResult ReadWebDavResponse(HttpWebResponse response)
         {
-            var result = new WebDavResult { Status = (int)response.StatusCode, ETag = response.Headers["ETag"] ?? "" };
+            var result = new WebDavResult { Status = (int)response.StatusCode, ETag = response.Headers["ETag"] ?? "", Location = response.Headers["Location"] ?? "" };
             try
             {
                 using (var stream = response.GetResponseStream())

@@ -24,24 +24,22 @@ import {
 import {
   isHostIsolated,
   isValidHost,
+  matchesHost,
   normalizeHost,
   normalizePort,
   parseHttpUrl,
   siteKeyFor,
   suggestBaseDomain,
 } from '../lib/domain.js';
-import { generatePassphrase, generatePassword, generatePin } from '../lib/generator.js';
-import { drawQrToCanvas } from '../lib/qr.js';
+import {
+  generatePassphrase,
+  generatePassword,
+  generatePin,
+  passphraseEntropyBits,
+  passwordEntropyBits,
+} from '../lib/generator.js';
 import { base64ToBytes, passwordStrength, sha256Hex } from '../lib/crypto.js';
 import { evaluateMasterPassword } from '../lib/strength.js';
-import { parseOtpAuthUri } from '../lib/totp.js';
-import { parseImportFile } from '../lib/importers.js';
-import { collectKdbxRows, kdbxFieldText } from '../lib/kdbx-map.js';
-import {
-  createSharePackage,
-  defaultShareExpiry,
-  openSharePackage,
-} from '../lib/share.js';
 import {
   applyI18n,
   installI18n,
@@ -51,13 +49,6 @@ import {
   tr,
 } from '../lib/i18n.js';
 import { installPrivacyShield } from '../lib/privacy.js';
-import {
-  assertDeviceCredential,
-  createDeviceCredential,
-  describeVerificationError,
-  deviceVerificationSupported,
-  platformVerifierAvailable,
-} from '../lib/webauthn.js';
 
 /**
  * Heavy optional vendor bundles (KDBX import/export and the jsQR fallback)
@@ -162,6 +153,7 @@ const state = {
   entries: [],
   selected: new Set(),
   shareSelected: new Set(),
+  copySite: null,
   shareReady: false,
   shareFilter: '',
   hostFilter: '',
@@ -807,9 +799,9 @@ function renderWebdavBackupStatus(status = state.webdavBackup) {
     meta.textContent = '保存 WebDAV 配置后即可备份。';
   } else {
     const at = status?.lastBackupAt ? formatSyncTime(status.lastBackupAt) : '从未';
-    const revision = status?.lastRevision ? ` · 远端 #${status.lastRevision}` : '';
+    const revision = status?.lastRevision ? ` · ${tr('远端 #')}${status.lastRevision}` : '';
     const name = status?.lastName ? ` · ${status.lastName}` : '';
-    meta.textContent = `上次备份：${at}${name}${revision}`;
+    meta.textContent = `${tr('上次备份：')}${at}${name}${revision}`;
   }
   if (status?.lastError) {
     $('webdavError').textContent = status.lastError;
@@ -1514,8 +1506,8 @@ async function refreshVaultManage() {
     name.textContent = vault.name;
     const meta = document.createElement('small');
     meta.textContent = vault.id === result.activeVaultId
-      ? '当前密码库'
-      : `创建于 ${formatDateTime(vault.createdAt)}${vault.keyFile ? ' · 需密钥文件' : ''}`;
+      ? tr('当前密码库')
+      : `${tr('创建于')} ${formatDateTime(vault.createdAt)}${vault.keyFile ? ` · ${tr('需密钥文件')}` : ''}`;
     copy.append(name, meta);
     const actions = document.createElement('div');
     actions.className = 'vault-manage-actions';
@@ -1574,7 +1566,7 @@ async function createVaultFromSettings() {
   setError($('vaultManageError'), '');
   const button = $('newVaultCreateBtn');
   setBusy(button, true, '创建中…');
-  const result = await send('SV_CREATE_VAULT', { name, password });
+  const result = await send('SV_CREATE_VAULT', { name, password, weakAck: Boolean(strength.needsConfirm) });
   setBusy(button, false);
   if (!result.ok) return setError($('vaultManageError'), result.error || '创建失败');
   $('newVaultName').value = '';
@@ -1857,11 +1849,12 @@ function updateShareSelectionUi() {
 }
 
 async function exportShare() {
+  const { createSharePackage, defaultShareExpiry } = await import('../lib/share.js');
   const button = $('shareExportBtn');
   setError($('shareError'), '');
   const password = $('sharePassword').value;
-  if (password.length < 8) {
-    setError($('shareError'), '分享密码至少需要 8 个字符');
+  if (password.length < 12) {
+    setError($('shareError'), '分享密码至少需要 12 个字符');
     return;
   }
   if (!state.shareSelected.size) {
@@ -1927,6 +1920,7 @@ async function detectShareKeyFile() {
 }
 
 async function importShare() {
+  const { openSharePackage } = await import('../lib/share.js');
   const button = $('shareImportBtn');
   setError($('shareError'), '');
   const file = $('shareFile').files?.[0];
@@ -2008,8 +2002,18 @@ async function refreshTravel() {
 function travelEntryHiddenByRule(entry) {
   const travel = state.travel || {};
   if ((travel.hiddenEntryIds || []).includes(entry.id)) return true;
-  const host = normalizeHost(entry.host || '');
-  if ((travel.hiddenHosts || []).some((hidden) => host === hidden || host.endsWith(`.${hidden}`))) {
+  const hiddenHosts = travel.hiddenHosts || [];
+  const isolated = state.settings?.isolatedDomains || [];
+  const portIsolation = Boolean(state.settings?.portIsolation);
+  if (
+    hiddenHosts.some((hidden) =>
+      matchesHost(entry, hidden, isolated, {
+        port: normalizePort(entry.port),
+        portIsolation,
+        url: entry.url || '',
+      }),
+    )
+  ) {
     return true;
   }
   const hiddenTags = new Set((travel.hiddenTags || []).map((tag) => String(tag).toLowerCase()));
@@ -2211,6 +2215,7 @@ async function refreshGateDeviceUnlock() {
 }
 
 async function deviceUnlockFromGate() {
+  const { assertDeviceCredential, describeVerificationError } = await import('../lib/webauthn.js');
   const button = $('gateDeviceUnlockBtn');
   setError($('gateError'), '');
   const vaultId = $('gateVaultSelect')?.value || '';
@@ -2264,6 +2269,7 @@ async function refreshDeviceBinding() {
 }
 
 async function enableDeviceBinding() {
+  const { createDeviceCredential, describeVerificationError, deviceVerificationSupported, platformVerifierAvailable } = await import('../lib/webauthn.js');
   const button = $('deviceEnableBtn');
   setError($('deviceBindError'), '');
   setBusy(button, true, tr('正在验证…'));
@@ -2800,7 +2806,7 @@ function renderVault() {
 
   const remaining = list.length - visible.length;
   $('loadMoreBtn').hidden = remaining <= 0;
-  $('loadMoreBtn').textContent = `显示更多（剩余 ${remaining} 条）`;
+  $('loadMoreBtn').textContent = tr('显示更多（剩余 {n} 条）').replace('{n}', String(remaining));
   renderBulkBar();
   void updateEntryOtps(true);
 }
@@ -2948,9 +2954,9 @@ function renderEntry(entry) {
 
   const meta = div(
     'entry-meta',
-    `记录于 ${formatDateTime(entry.passwordChangedAt)} · ${formatRelative(
+    `${tr('记录于')} ${formatDateTime(entry.passwordChangedAt)} · ${formatRelative(
       entry.passwordChangedAt,
-    )}${entry.expiresAt ? ` · 到期 ${entry.expiresAt}` : ''}`,
+    )}${entry.expiresAt ? ` · ${tr('到期')} ${entry.expiresAt}` : ''}`,
   );
   main.append(titleRow, sub, meta);
 
@@ -2959,8 +2965,8 @@ function renderEntry(entry) {
     totpChip = document.createElement('button');
     totpChip.type = 'button';
     totpChip.className = 'entry-totp';
-    totpChip.title = '查看动态码';
-    totpChip.setAttribute('aria-label', `${entry.title || entry.host} 的动态码`);
+    totpChip.title = tr('查看动态码');
+    totpChip.setAttribute('aria-label', `${entry.title || entry.host} ${tr('的动态码')}`);
     const codeNode = document.createElement('strong');
     codeNode.dataset.entryOtpCode = entry.id;
     codeNode.textContent = '------';
@@ -2985,6 +2991,25 @@ function renderEntry(entry) {
     renderVault();
   });
   const copyButton = miniButton('复制密码', 'primary-mini');
+  const copyUserButton = entry.username ? miniButton('复制用户名') : null;
+  if (copyUserButton) {
+    copyUserButton.addEventListener('click', async () => {
+      const seconds = Number(state.settings.clipboardClearSeconds) || 0;
+      const ok = await copyText(entry.username, { clearAfterSeconds: seconds });
+      toast(
+        ok ? clipboardMessage('用户名已复制', seconds) : '复制失败，请手动选择',
+        ok ? {} : { error: true },
+      );
+    });
+  }
+  const copySiteButton =
+    entry.host && (entry.kind || 'login') === 'login' ? miniButton('复制本站到新地址') : null;
+  if (copySiteButton) {
+    copySiteButton.title = tr('把 {host} 下的全部登录账号和密码复制到另一个地址').replace('{host}', entry.host);
+    copySiteButton.addEventListener('click', () =>
+      openCopySiteDialog(entry.host, entry.port || ''),
+    );
+  }
   const revealButton = miniButton('显示密码');
   const editButton = miniButton('编辑');
   const deleteButton = miniButton('删除', 'danger');
@@ -2996,6 +3021,8 @@ function renderEntry(entry) {
   actions.append(
     favoriteButton,
     copyButton,
+    ...(copyUserButton ? [copyUserButton] : []),
+    ...(copySiteButton ? [copySiteButton] : []),
     ...(historyButton ? [historyButton] : []),
     ...(attachmentsButton ? [attachmentsButton] : []),
     revealButton,
@@ -3259,6 +3286,7 @@ function buildOtpAuthUri(entry) {
 }
 
 async function toggleTotpQr() {
+  const { drawQrToCanvas } = await import('../lib/qr.js');
   const box = $('totpQrBox');
   const canvas = $('totpQrCanvas');
   if (!box || !canvas || !totpId) return;
@@ -3463,10 +3491,37 @@ function addCustomFieldRow(field = {}) {
   label.placeholder = '字段名称';
   label.maxLength = 100;
   label.value = field.label || '';
+  const type = document.createElement('select');
+  type.className = 'custom-field-type';
+  for (const [typeValue, typeLabel] of [
+    ['text', '文本'],
+    ['url', '网址'],
+    ['date', '日期'],
+    ['otp', '动态码种子'],
+    ['password', '密码'],
+  ]) {
+    const option = document.createElement('option');
+    option.value = typeValue;
+    option.textContent = typeLabel;
+    type.appendChild(option);
+  }
+  const initialType = ['text', 'url', 'date', 'otp', 'password'].includes(field.type)
+    ? field.type
+    : field.secret
+      ? 'password'
+      : 'text';
+  type.value = initialType;
   const value = document.createElement('input');
-  value.type = field.secret ? 'password' : 'text';
+  value.type = initialType === 'password' ? 'password' : 'text';
   value.className = 'custom-field-value';
-  value.placeholder = '字段值';
+  value.placeholder =
+    initialType === 'date'
+      ? 'YYYY-MM-DD'
+      : initialType === 'url'
+        ? 'https://…'
+        : initialType === 'otp'
+          ? 'Base32 密钥或 otpauth:// 链接'
+          : '字段值';
   value.maxLength = 2000;
   value.value = field.value || '';
   const secretLabel = document.createElement('label');
@@ -3474,14 +3529,26 @@ function addCustomFieldRow(field = {}) {
   const secret = document.createElement('input');
   secret.type = 'checkbox';
   secret.className = 'custom-field-secret';
-  secret.checked = Boolean(field.secret);
+  secret.checked = Boolean(field.secret) || initialType === 'password';
   secret.addEventListener('change', () => {
     value.type = secret.checked ? 'password' : 'text';
+  });
+  type.addEventListener('change', () => {
+    if (type.value === 'password') secret.checked = true;
+    value.type = secret.checked ? 'password' : 'text';
+    value.placeholder =
+      type.value === 'date'
+        ? 'YYYY-MM-DD'
+        : type.value === 'url'
+          ? 'https://…'
+          : type.value === 'otp'
+            ? 'Base32 密钥或 otpauth:// 链接'
+            : '字段值';
   });
   secretLabel.append(secret, span('', '敏感'));
   const remove = miniButton('移除', 'danger');
   remove.addEventListener('click', () => row.remove());
-  row.append(label, value, secretLabel, remove);
+  row.append(label, type, value, secretLabel, remove);
   box.appendChild(row);
 }
 
@@ -3498,9 +3565,11 @@ function collectEntryCustomFields() {
   const fields = [];
   for (const row of box.querySelectorAll('.custom-field-row')) {
     const label = row.querySelector('.custom-field-label')?.value.trim() || '';
+    const type = row.querySelector('.custom-field-type')?.value || 'text';
     const value = row.querySelector('.custom-field-value')?.value || '';
-    const secret = Boolean(row.querySelector('.custom-field-secret')?.checked);
-    if (label || value) fields.push({ label, value, secret });
+    const secret =
+      Boolean(row.querySelector('.custom-field-secret')?.checked) || type === 'password';
+    if (label || value) fields.push({ label, value, type, secret });
   }
   return fields;
 }
@@ -3604,6 +3673,8 @@ async function openEntryDialog(id = null) {
       ? `${result.host}:${result.port}`
       : result.host || '';
     $('entryUrls').value = Array.isArray(result.urls) ? result.urls.join('\n') : '';
+    if ($('entryKind')) $('entryKind').value = result.kind || 'login';
+    if ($('entryMatchDetection')) $('entryMatchDetection').value = result.matchDetection || 'default';
     $('entryTitle').value = result.title || '';
     $('entryUsername').value = result.username || '';
     $('entryAliasEmail').value = result.aliasEmail || '';
@@ -3648,6 +3719,8 @@ async function openEntryDialog(id = null) {
   } else {
     $('entryHost').value = '';
     $('entryUrls').value = '';
+    if ($('entryKind')) $('entryKind').value = 'login';
+    if ($('entryMatchDetection')) $('entryMatchDetection').value = 'default';
     $('entryTitle').value = '';
     $('entryUsername').value = '';
     $('entryAliasEmail').value = '';
@@ -3675,7 +3748,7 @@ async function openEntryDialog(id = null) {
     renderEntryAttachments();
   }
 
-  updateEntryPolicyHint();
+  syncEntryKind();
   updateStrength($('entryPassword'), $('entryStrengthBar'), $('entryStrengthText'));
   $('entryDialog').showModal();
   setTimeout(() => {
@@ -3683,9 +3756,59 @@ async function openEntryDialog(id = null) {
   }, 40);
 }
 
+function syncEntryKind() {
+  const kind = $('entryKind')?.value || 'login';
+  const match = $('entryMatchDetection');
+  if (match) match.disabled = kind !== 'login';
+  updateEntryPolicyHint();
+}
+
+function openCopySiteDialog(sourceHost, sourcePort) {
+  state.copySite = { sourceHost, sourcePort: sourcePort || '' };
+  $('copySiteSource').textContent = sourcePort ? `${sourceHost}:${sourcePort}` : sourceHost;
+  $('copySiteTarget').value = '';
+  setError($('copySiteError'), '');
+  $('copySiteDialog').showModal();
+  $('copySiteTarget').focus();
+}
+
+async function confirmCopySite() {
+  const source = state.copySite;
+  if (!source) return;
+  const target = $('copySiteTarget').value.trim();
+  if (!target) {
+    setError($('copySiteError'), '请输入新地址，例如 https://new.example.com');
+    return;
+  }
+  const button = $('copySiteConfirm');
+  setBusy(button, true, '复制中…');
+  const result = await send('SV_COPY_SITE_ENTRIES', {
+    sourceHost: source.sourceHost,
+    sourcePort: source.sourcePort,
+    target,
+  });
+  setBusy(button, false);
+  if (!result.ok) {
+    setError($('copySiteError'), result.error || '复制失败');
+    return;
+  }
+  $('copySiteDialog').close();
+  toast(
+    `已复制 ${result.copied} 个账号到 ${result.targetHost}${
+      result.skipped ? `（跳过 ${result.skipped} 个重复）` : ''
+    }`,
+  );
+  await loadAll();
+}
+
 function updateEntryPolicyHint() {
   const host = normalizeHost($('entryHost').value);
   const hint = $('entryPolicyHint');
+  const kind = $('entryKind')?.value || 'login';
+  if (kind !== 'login') {
+    hint.textContent = '非登录条目（笔记、密钥、资料等）不会出现在网站填充候选中，网站域名可留空。';
+    return;
+  }
   if (!host) {
     hint.textContent = '输入完整域名后显示匹配规则';
     return;
@@ -3738,6 +3861,7 @@ async function decodeQrImage(file) {
 
 async function importTotpQr(file) {
   if (!file) return;
+  const { parseOtpAuthUri } = await import('../lib/totp.js');
   const hint = $('entryTotpHint');
   try {
     const raw = await decodeQrImage(file);
@@ -3764,10 +3888,16 @@ function syncEntryTotpType() {
 
 async function saveEntry() {
   setError($('entryError'), '');
+  const kind = $('entryKind')?.value || 'login';
+  const isLogin = kind === 'login';
   const rawHost = $('entryHost').value.trim();
-  const parsedHost = parseHttpUrl(rawHost) || parseHttpUrl(`https://${rawHost}`);
+  const parsedHost = parseHttpUrl(rawHost) || (rawHost ? parseHttpUrl(`https://${rawHost}`) : null);
   const host = normalizeHost(parsedHost?.hostname || rawHost);
-  if (!host) {
+  if (isLogin && !host) {
+    setError($('entryError'), '请输入有效的网站域名，例如 example.com');
+    return;
+  }
+  if (host && !isValidHost(host)) {
     setError($('entryError'), '请输入有效的网站域名，例如 example.com');
     return;
   }
@@ -3780,8 +3910,16 @@ async function saveEntry() {
     note: $('entryPasskeyNote').value.trim(),
   };
   const hasPasskey = Boolean(passkey.credentialId || passkey.rpId || passkey.username || passkey.note);
-  if (!password && !hasPasskey) {
+  const hasOtherContent =
+    Boolean($('entryNotes').value.trim()) ||
+    collectEntryCustomFields().length > 0 ||
+    (state.entryAttachments || []).length > 0;
+  if (isLogin && !password && !hasPasskey) {
     setError($('entryError'), '密码不能为空；只有 Passkey 记录时可以留空');
+    return;
+  }
+  if (!isLogin && !password && !hasPasskey && !hasOtherContent) {
+    setError($('entryError'), '请至少填写备注、自定义字段、附件或密码之一');
     return;
   }
 
@@ -3797,6 +3935,8 @@ async function saveEntry() {
   setBusy(button, true, '保存中…');
   const editing = Boolean(state.editingId);
   const payload = {
+    kind,
+    matchDetection: isLogin ? $('entryMatchDetection')?.value || 'default' : 'default',
     host,
     port,
     title: $('entryTitle').value.trim(),
@@ -3820,7 +3960,7 @@ async function saveEntry() {
     expiresAt: $('entryExpiresAt').value || '',
     requireReauth: $('entryRequireReauth').checked,
     attachments: state.entryAttachments,
-    url: parsedHost?.href || `https://${host}${port ? `:${port}` : ''}/`,
+    url: parsedHost?.href || (host ? `https://${host}${port ? `:${port}` : ''}/` : ''),
     urls: $('entryUrls').value,
   };
   const result = state.editingId
@@ -3834,7 +3974,7 @@ async function saveEntry() {
   }
   $('entryDialog').close();
   const account = payload.username || '无用户名';
-  toast(account, `已${editing ? '更新' : '新增'}账号 · ${payload.host}`);
+  toast(account, `已${editing ? '更新' : '新增'}账号${payload.host ? ` · ${payload.host}` : ''}`);
   await loadAll();
 }
 
@@ -3955,6 +4095,7 @@ function applySettings() {
     'showIcon',
     'autoFill',
     'autoOpenOnFocus',
+    'autoFillOnPageLoad',
     'allowSequenceSubmit',
     'privacyShieldOnBlur',
     'takeoverMode',
@@ -3970,6 +4111,8 @@ function applySettings() {
     input.checked = notify[input.dataset.notify] !== false;
   });
   $('chromeSaveToggle').checked = Boolean(settings.disableChromeSavePrompt);
+  const onboarding = $('onboardingCard');
+  if (onboarding) onboarding.hidden = Boolean(settings.onboardingDone);
 }
 
 function hasClipboardReadPermission() {
@@ -3992,8 +4135,8 @@ async function refreshClipboardPermission() {
   const granted = await hasClipboardReadPermission();
   $('enableClipboardReadBtn').hidden = granted;
   $('clipboardReadStatus').textContent = granted
-    ? '已允许读取剪贴板，自动清除会校验内容后再清空。'
-    : '未允许读取剪贴板；自动清除会跳过，仍可用“立即清除剪贴板”。';
+    ? tr('已允许读取剪贴板，自动清除会校验内容后再清空。')
+    : tr('未允许读取剪贴板；自动清除会跳过，仍可用“立即清除剪贴板”。');
 }
 
 async function requestClipboardReadPermission() {
@@ -4030,8 +4173,11 @@ function renderUsage() {
   const { bytes = 0, quota = 10 * 1024 * 1024, entries = 0 } = state.usage;
   const percent = quota > 0 ? bytes / quota : 0;
   box.className = `status-box${percent > 0.85 ? ' warn' : ''}`;
-  box.textContent = `本地存储：${formatBytes(bytes)} / ${formatBytes(quota)} · ${entries} 条账号${
-    percent > 0.85 ? ' · 接近配额，请导出备份并清理' : ''
+  box.textContent = `${tr('本地存储：{used} / {quota} · {n} 条账号')
+    .replace('{used}', formatBytes(bytes))
+    .replace('{quota}', formatBytes(quota))
+    .replace('{n}', String(entries))}${
+    percent > 0.85 ? tr(' · 接近配额，请导出备份并清理') : ''
   }`;
 }
 
@@ -4045,6 +4191,17 @@ function renderTakeover() {  const status = state.takeover;
     badge.textContent = '检测中';
     box.textContent = '正在读取 Chrome 设置…';
     box.className = 'status-box';
+    return;
+  }
+
+  if (status.needsPermission) {
+    badge.textContent = '按需授权';
+    badge.className = 'tag';
+    toggle.disabled = false;
+    toggle.checked = Boolean(state.settings.disableChromeSavePrompt);
+    restore.hidden = true;
+    box.className = 'status-box';
+    box.textContent = '接管 Chrome 保存提示需要额外的 privacy 权限；打开上方开关时浏览器会请求授权。';
     return;
   }
 
@@ -4273,6 +4430,7 @@ async function kdbxEngine() {
 }
 
 async function importKdbxFile() {
+  const { collectKdbxRows } = await import('../lib/kdbx-map.js');
   setError($('kdbxError'), '');
   const file = $('kdbxFile').files?.[0];
   const password = $('kdbxPassword').value;
@@ -4389,6 +4547,27 @@ async function exportKdbx() {
               }&algorithm=${encodeURIComponent(entry.totpAlgorithm || 'SHA1')}`,
         );
       }
+      if (Array.isArray(entry.customFields) && entry.customFields.length) {
+        item.fields.set('sv_custom_fields', JSON.stringify(entry.customFields));
+      }
+      if (Array.isArray(entry.attachments) && entry.attachments.length) {
+        const meta = {};
+        for (const attachment of entry.attachments) {
+          try {
+            const bytes = base64ToBytes(attachment.data || '');
+            if (!bytes.length) continue;
+            const binary = await db.createBinary(bytes);
+            const name = attachment.name || 'file';
+            item.binaries.set(name, binary);
+            meta[name] = attachment.mime || 'application/octet-stream';
+          } catch {
+            /* skip an attachment that cannot be decoded */
+          }
+        }
+        if (Object.keys(meta).length) {
+          item.fields.set('sv_attachment_meta', JSON.stringify(meta));
+        }
+      }
     }
     const buffer = await db.save();
     const blob = new Blob([buffer], { type: 'application/octet-stream' });
@@ -4398,7 +4577,7 @@ async function exportKdbx() {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 5000);
     $('kdbxExportPassword').value = '';
-    toast(`已导出 ${state.entries.length} 个账号到 KDBX`);
+    toast(`已导出 ${secrets.entries.length} 个账号到 KDBX`);
   } catch (error) {
     setError($('kdbxError'), error?.message || 'KDBX 导出失败');
   } finally {
@@ -4407,6 +4586,7 @@ async function exportKdbx() {
 }
 
 async function importCsvFile(file) {
+  const { parseImportFile } = await import('../lib/importers.js');
   $('importResult').hidden = true;
   $('importPreview').hidden = true;
   setError($('importResult'), '');
@@ -4786,9 +4966,12 @@ async function refreshBackupHealth() {
   }
   const days = Math.floor((Date.now() - Number(meta.at)) / 86_400_000);
   box.className = days > 30 ? 'status-box warn' : 'status-box';
-  box.textContent = `最近备份：${formatDateTime(meta.at)}（${days} 天前）${
-    meta.checksum ? ` · SHA-256 ${meta.checksum.slice(0, 12)}…` : ''
-  }${days > 30 ? '。建议重新备份。' : ''}`;
+  box.textContent = `${tr('最近备份：')}${formatDateTime(meta.at)}${tr('（{n} 天前）').replace(
+    '{n}',
+    String(days),
+  )}${meta.checksum ? ` · SHA-256 ${meta.checksum.slice(0, 12)}…` : ''}${
+    days > 30 ? tr('。建议重新备份。') : ''
+  }`;
 }
 
 async function verifyBackupStructure() {
@@ -5032,6 +5215,7 @@ async function changeMasterPassword() {
   const result = await send('SV_CHANGE_MASTER', {
     currentPassword: current,
     newPassword: next,
+    weakAck: Boolean(strength.needsConfirm),
   });
   setBusy(button, false);
   if (!result.ok) {
@@ -5104,6 +5288,27 @@ async function setChromeSavePrompt(disabled) {
   ) {
     $('chromeSaveToggle').checked = false;
     return;
+  }
+  if (disabled) {
+    // B11: "privacy" is an optional permission; ask for it in the same click.
+    let granted = true;
+    try {
+      granted = await new Promise((resolve) => {
+        chrome.permissions.contains({ permissions: ['privacy'] }, (has) => resolve(Boolean(has)));
+      });
+      if (!granted) {
+        granted = await new Promise((resolve) => {
+          chrome.permissions.request({ permissions: ['privacy'] }, (ok) => resolve(Boolean(ok)));
+        });
+      }
+    } catch {
+      granted = false;
+    }
+    if (!granted) {
+      $('chromeSaveToggle').checked = false;
+      toast('未获得 privacy 权限，无法自动修改 Chrome 设置；可在 chrome://password-manager/settings 手动关闭', { error: true });
+      return;
+    }
   }
   const result = await send('SV_SET_CHROME_SAVE_PROMPT', { disabled });
   if (!result.ok) {
@@ -5378,6 +5583,12 @@ function previewGeneratedPassword() {
   }
   const value = options.mode === 'passphrase' ? generatePassphrase(options) : generatePassword(options);
   if ($('genPreview')) $('genPreview').textContent = value;
+  const bits =
+    options.mode === 'passphrase'
+      ? passphraseEntropyBits(options.words, options)
+      : passwordEntropyBits(options);
+  const label = bits >= 100 ? '很强' : bits >= 70 ? '较强' : bits >= 50 ? '一般' : '偏弱';
+  if ($('genEntropy')) $('genEntropy').textContent = `约 ${bits} bits 熵 · ${label}`;
   state.generatorPreview = value;
 }
 
@@ -5884,7 +6095,7 @@ function bindEvents() {
     }
     const button = $('gateSetupBtn');
     setBusy(button, true, '正在创建加密密码库…');
-    const result = await send('SV_SETUP', { password, keyFileBase64 });
+    const result = await send('SV_SETUP', { password, keyFileBase64, weakAck: Boolean(strength.needsConfirm) });
     setBusy(button, false);
     if (!result.ok) {
       setError($('gateError'), result.error || '创建失败');
@@ -6015,7 +6226,8 @@ function bindEvents() {
     $('entryReveal').textContent = '隐藏';
     updateStrength($('entryPassword'), $('entryStrengthBar'), $('entryStrengthText'));
   });
-  $('entryTotp').addEventListener('input', () => {
+  $('entryTotp').addEventListener('input', async () => {
+    const { parseOtpAuthUri } = await import('../lib/totp.js');
     state.entryTotpMeta = null;
     const raw = $('entryTotp').value.trim();
     if (!raw) {
@@ -6312,6 +6524,13 @@ function bindEvents() {
     });
   });
   $('attachmentsClose')?.addEventListener('click', () => $('attachmentsDialog')?.close());
+  $('entryKind')?.addEventListener('change', () => syncEntryKind());
+  $('onboardingDoneBtn')?.addEventListener('click', () =>
+    void saveSettings({ onboardingDone: true }),
+  );
+  $('copySiteClose')?.addEventListener('click', () => $('copySiteDialog')?.close());
+  $('copySiteCancel')?.addEventListener('click', () => $('copySiteDialog')?.close());
+  $('copySiteConfirm')?.addEventListener('click', () => void confirmCopySite());
   const autoRanges = {
     webdavAutoBackupHours: [1, 168, 24],
     webdavKeepCopies: [0, 200, 10],

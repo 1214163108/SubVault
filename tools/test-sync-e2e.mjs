@@ -110,14 +110,14 @@ try {
     }),
   );
   await b.page.waitForSelector('#gateImportPrompt:not([hidden])', { timeout: 10000 });
-  fs.mkdirSync(path.join(root, 'docs'), { recursive: true });
-  await b.page.screenshot({ path: path.join(root, 'docs', 'sync-import-gate.png') });
+  fs.mkdirSync(path.join(root, '.tmp', 'screenshots'), { recursive: true });
+  await b.page.screenshot({ path: path.join(root, '.tmp', 'screenshots', 'sync-import-gate.png') });
 
   const popup = await b.context.newPage();
   await popup.setViewportSize({ width: 382, height: 600 });
   await popup.goto(`chrome-extension://${b.id}/src/popup/popup.html`);
   await popup.waitForSelector('#syncImportPrompt:not([hidden])', { timeout: 10000 });
-  await popup.screenshot({ path: path.join(root, 'docs', 'popup-sync-import.png') });
+  await popup.screenshot({ path: path.join(root, '.tmp', 'screenshots', 'popup-sync-import.png') });
   await popup.close();
 
   await b.page.evaluate(() => {

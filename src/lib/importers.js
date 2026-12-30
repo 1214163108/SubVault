@@ -99,6 +99,38 @@ export function parseBitwardenJson(text) {
   };
 }
 
+const MAX_ZIP_ENTRY_BYTES = 64 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES = 128 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 2000;
+
+async function inflateBounded(data, maxBytes) {
+  const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try {
+        await reader.cancel();
+      } catch {
+        /* ignore */
+      }
+      throw new Error('1PUX 解压后内容过大，已拒绝导入');
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 function readZipEntries(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let eocd = -1;
@@ -110,29 +142,38 @@ function readZipEntries(bytes) {
   }
   if (eocd < 0) throw new Error('1PUX 不是有效的 ZIP 文件');
   const count = view.getUint16(eocd + 10, true);
+  if (count > MAX_ZIP_ENTRIES) throw new Error('1PUX 压缩包条目过多，已拒绝导入');
   let offset = view.getUint32(eocd + 16, true);
   const decoder = new TextDecoder();
   const entries = new Map();
+  const invalid = () => new Error('1PUX 不是有效的 ZIP 文件');
   const inflate = async (data) => {
     if (typeof DecompressionStream !== 'function') {
       throw new Error('当前浏览器不支持解压 1PUX');
     }
-    const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-    return new Uint8Array(await new Response(stream).arrayBuffer());
+    return inflateBounded(data, MAX_ZIP_ENTRY_BYTES);
   };
   const jobs = [];
+  let declaredTotal = 0;
   for (let i = 0; i < count; i += 1) {
-    if (view.getUint32(offset, true) !== 0x02014b50) break;
+    if (offset + 46 > bytes.length || view.getUint32(offset, true) !== 0x02014b50) break;
     const method = view.getUint16(offset + 10, true);
     const compressedSize = view.getUint32(offset + 20, true);
+    const uncompressedSize = view.getUint32(offset + 24, true);
     const nameLength = view.getUint16(offset + 28, true);
     const extraLength = view.getUint16(offset + 30, true);
     const commentLength = view.getUint16(offset + 32, true);
     const localOffset = view.getUint32(offset + 42, true);
+    if (offset + 46 + nameLength > bytes.length) throw invalid();
     const name = decoder.decode(bytes.subarray(offset + 46, offset + 46 + nameLength));
+    if (localOffset + 30 > bytes.length) throw invalid();
     const localNameLength = view.getUint16(localOffset + 26, true);
     const localExtraLength = view.getUint16(localOffset + 28, true);
     const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+    if (dataStart + compressedSize > bytes.length) throw invalid();
+    if (uncompressedSize > MAX_ZIP_ENTRY_BYTES) throw new Error('1PUX 解压后内容过大，已拒绝导入');
+    declaredTotal += uncompressedSize;
+    if (declaredTotal > MAX_ZIP_TOTAL_BYTES) throw new Error('1PUX 解压后内容过大，已拒绝导入');
     const compressed = bytes.subarray(dataStart, dataStart + compressedSize);
     if (method === 0) {
       entries.set(name, compressed);
@@ -145,7 +186,14 @@ function readZipEntries(bytes) {
     }
     offset += 46 + nameLength + extraLength + commentLength;
   }
-  return Promise.all(jobs).then(() => entries);
+  return Promise.all(jobs).then(() => {
+    let total = 0;
+    for (const data of entries.values()) {
+      total += data.byteLength;
+      if (total > MAX_ZIP_TOTAL_BYTES) throw new Error('1PUX 解压后内容过大，已拒绝导入');
+    }
+    return entries;
+  });
 }
 
 function parseOnePasswordItem(item, folders) {

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { chromium } from 'playwright';
 
 const root = path.resolve(import.meta.dirname, '..');
+fs.mkdirSync(path.join(root, '.tmp', 'screenshots'), { recursive: true });
 const syncDir = path.join(root, '.tmp-host', 'settings-nav-data');
 fs.rmSync(syncDir, { recursive: true, force: true });
 fs.mkdirSync(syncDir, { recursive: true });
@@ -35,6 +36,12 @@ try {
   const page = await context.newPage();
   const base = `chrome-extension://${extensionId}/src/options/options.html`;
   await page.goto(base);
+  // v2.9.0 opens an onboarding tab on a fresh install; it takes the foreground
+  // and throttles this page, which makes full-page screenshots stall.
+  for (const other of context.pages()) {
+    if (other !== page) await other.close().catch(() => {});
+  }
+  await page.bringToFront();
   await page.waitForFunction(() => Boolean(window.chrome?.runtime?.id));
   await page.evaluate(() =>
     chrome.runtime.sendMessage({ type: 'SV_SETUP', password: 'SubVault-Test-2026!Qm7#' }),
@@ -173,7 +180,7 @@ try {
   result.checks.formatSamplePresent = before !== '—' && /\d/.test(before);
   result.checks.languageSelectVisible = await page.locator('#uiLanguageSelect').isVisible();
 
-  await page.screenshot({ path: path.join(root, 'docs', 'settings-nav.png'), fullPage: true });
+  await page.screenshot({ path: path.join(root, '.tmp', 'screenshots', 'settings-nav.png'), fullPage: true });
 
   // Popup three-tab layout.
   const popup = await context.newPage();
@@ -221,7 +228,7 @@ try {
   await popup.click('.popup-tab[data-popup-tab="site"]');
   await popup.waitForTimeout(250);
   result.popup.siteLayout = await measure();
-  await popup.screenshot({ path: path.join(root, 'docs', 'popup-tabs.png') });
+  await popup.screenshot({ path: path.join(root, '.tmp', 'screenshots', 'popup-tabs.png') });
   await popup.click('.popup-tab[data-popup-tab="tools"]');
   await popup.waitForTimeout(250);
   await popup.goto(`chrome-extension://${extensionId}/src/popup/popup.html#search`);

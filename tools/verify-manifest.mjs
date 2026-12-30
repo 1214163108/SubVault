@@ -42,8 +42,16 @@ const required = [
 
 for (const file of new Set(required)) exists(file);
 
-for (const permission of ['storage', 'alarms', 'activeTab', 'privacy', 'idle']) {
+for (const permission of ['storage', 'alarms', 'activeTab', 'idle']) {
   if (!manifest.permissions?.includes(permission)) errors.push(`缺少权限：${permission}`);
+}
+// chrome.privacy is requested on demand when the user enables takeover of
+// Chrome's save-password prompt, so it may live in optional_permissions.
+if (
+  !manifest.permissions?.includes('privacy') &&
+  !manifest.optional_permissions?.includes('privacy')
+) {
+  errors.push('缺少权限：privacy（permissions 或 optional_permissions）');
 }
 
 if (manifest.content_scripts?.some((script) => script.run_at !== 'document_start')) {
